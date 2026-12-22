@@ -1351,6 +1351,12 @@ if(STRATA_BUILD_HY4)
   endif()
 endif()
 
+# ---- strata-ds41: DeepSeek-V4.1-Flash-1214 HIP/CUDA engine ----
+option(STRATA_BUILD_DEEPSEEK41 "Build strata-ds41: DeepSeek-V4.1-Flash-1214 engine" ON)
+if(STRATA_BUILD_DEEPSEEK41 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/deepseek41/CMakeLists.txt")
+  add_subdirectory(src/deepseek41)
+endif()
+
 # ---- strata-inkling: standalone Inkling-2-Mini (.strata v1.1) shape-engine binary (CMake component `inkling2`) ----
 option(STRATA_BUILD_INKLING "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine (alias of STRATA_BUILD_INKLING2)" ON)
 option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 continuous batching" ON)
