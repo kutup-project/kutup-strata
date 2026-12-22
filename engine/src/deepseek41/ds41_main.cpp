@@ -27,6 +27,7 @@ static void print_usage(const char* prog) {
                  "  --vram-reserve-mib N     VRAM headroom per GPU in MiB (default: 2048)\n"
                  "  --threads N              CPU threads for DDR5 routed experts (default: auto)\n"
                  "  --profile PATH           Expert routing profile (.prof) for hot VRAM placement\n"
+                 "  --user-profile PATH      Persistent session-learned routing profile (.prof)\n"
                  "  --dspark                 Enable DSpark 5-token block speculative drafter\n"
                  "  --dspark-profile PATH    DSpark expert ranking profile (.prof)\n"
                  "  --dspark-experts N       Experts/stage to keep in DSpark (default: 128; e.g. 64 saves ~3 GiB VRAM)\n"
@@ -176,32 +177,27 @@ static double json_num(const std::string& line, const char* key, double def_val)
     return end != line.c_str() + p ? v : def_val;
 }
 
-// Batched prompt prefill (up to kMaxStepBatch = 8 tokens per pass) + DSpark feature injection
+// Chunked prompt prefill (up to kMaxPrefillBatch = 64 tokens per pass) + DSpark feature injection
 static bool prefill_tokens(Ds41Engine& engine, Ds41Dspark* dspark, const std::vector<int32_t>& prompt,
                            size_t start_pos, bool need_full_logits, int32_t& first_tok,
                            std::vector<float>& logits, std::vector<int32_t>& kv_tokens, std::string& err) {
-    const int n_vocab = engine.geo().n_vocab;
+    const int ff = engine.captured_feature_floats();
     for (size_t i = start_pos; i < prompt.size();) {
-        const int T = (int) std::min<size_t>((size_t) kMaxStepBatch, prompt.size() - i);
+        const int T = (int) std::min<size_t>((size_t) kMaxPrefillBatch, prompt.size() - i);
         const bool last_chunk = (i + (size_t) T == prompt.size());
-        int32_t out_toks[kMaxStepBatch] = {};
-        if (!engine.step_batch(prompt.data() + i, T, (int64_t) i, last_chunk,
-                               (last_chunk && !need_full_logits) ? out_toks : nullptr,
-                               (last_chunk && need_full_logits) ? logits.data() : nullptr, err)) {
+        if (!engine.prefill_chunk(prompt.data() + i, T, (int64_t) i, last_chunk,
+                                  (last_chunk && !need_full_logits) ? &first_tok : nullptr,
+                                  (last_chunk && need_full_logits) ? logits.data() : nullptr, err)) {
             return false;
         }
-        if (T > 1) engine.commit_window((int64_t) (i + (size_t) T));
-        if (dspark && engine.captured_features()) {
-            if (!dspark->inject((int64_t) i, T, engine.captured_features(), err)) return false;
-        }
-        for (int t = 0; t < T; ++t) kv_tokens.push_back(prompt[i + (size_t) t]);
-        if (last_chunk) {
-            if (!need_full_logits) first_tok = out_toks[T - 1];
-            else if (T > 1) {
-                // Move last row's logits to front of `logits`
-                std::memmove(logits.data(), logits.data() + (size_t) (T - 1) * n_vocab, (size_t) n_vocab * 4);
+        if (dspark && engine.captured_features() && ff > 0) {
+            const float* feats = engine.captured_features();
+            for (int t0 = 0; t0 < T; t0 += kMaxStepBatch) {
+                const int nt = std::min(kMaxStepBatch, T - t0);
+                if (!dspark->inject((int64_t) i + t0, nt, feats + (size_t) t0 * ff, err)) return false;
             }
         }
+        for (int t = 0; t < T; ++t) kv_tokens.push_back(prompt[i + (size_t) t]);
         i += (size_t) T;
     }
     return true;
@@ -413,6 +409,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-reserve-mib") cfg.vram_reserve_mib = (size_t) std::atoll(next().c_str());
         else if (a == "--threads") cfg.cpu_threads = std::atoi(next().c_str());
         else if (a == "--profile") cfg.profile_path = next();
+        else if (a == "--user-profile") cfg.user_profile_path = next();
         else if (a == "--dspark") use_dspark = true;
         else if (a == "--dspark-profile") dspark_profile = next();
         else if (a == "--dspark-experts") dspark_experts = std::atoi(next().c_str());

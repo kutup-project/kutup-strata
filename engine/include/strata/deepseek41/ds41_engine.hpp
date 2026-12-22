@@ -15,6 +15,7 @@
 namespace strata::ds41 {
 
 constexpr int kMaxStepBatch = 8;
+constexpr int kMaxPrefillBatch = 64;
 
 struct Ds41Config {
     std::string model_path;
@@ -26,6 +27,7 @@ struct Ds41Config {
     int cpu_threads = 0;         // 0 = auto (hardware_concurrency)
     bool load_engram_ram = true; // true = load full Engram into DDR5 RAM (0 NVMe runtime reads)
     std::string profile_path;    // optional deepseek41-40x384.prof for hot-expert VRAM placement
+    std::string user_profile_path; // optional persistent session-learned routing profile (.prof)
 };
 
 struct Ds41Stats {
@@ -39,6 +41,7 @@ struct Ds41Stats {
     size_t ram_embd_bytes = 0;
     uint64_t gpu_expert_hits = 0;
     uint64_t ram_expert_hits = 0;
+    uint64_t dynamic_swaps = 0;
     double cpu_exp_sec = 0.0;
 };
 
@@ -67,6 +70,16 @@ public:
     /// If next_toks != nullptr, writes T greedy argmax tokens; if logits_out != nullptr, writes T * n_vocab floats.
     bool step_batch(const int32_t* tokens, int T, int64_t pos0, bool want_logits, int32_t* next_toks,
                     float* logits_out, std::string& err);
+
+    /// Chunked prefill of T consecutive prompt tokens (1..kMaxPrefillBatch, up to 64) at pos0..pos0+T-1.
+    /// Runs attention in 8-token tiles (committing compressor state in-order) and batches all routed MoE experts
+    /// across the entire T-token chunk so DDR5 expert reads are amortized up to 8x.
+    /// If want_last_logits is true, writes the last token's argmax to `last_tok` and/or logits to `last_logits`.
+    bool prefill_chunk(const int32_t* tokens, int T, int64_t pos0, bool want_last_logits, int32_t* last_tok,
+                       float* last_logits, std::string& err);
+
+    /// Save the current session-learned per-layer hot-expert rankings in .prof format.
+    bool save_user_profile(const std::string& path) const;
 
     /// Commit the first `next_pos - win_pos0` tokens of the last T > 1 window into compressor state.
     void commit_window(int64_t next_pos);

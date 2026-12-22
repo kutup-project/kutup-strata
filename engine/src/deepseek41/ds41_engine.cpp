@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -34,7 +36,8 @@ namespace strata::ds41 {
 namespace {
 
 constexpr int kSplitCuts[] = {2, 8, 14, 20};
-constexpr int kBT = kMaxStepBatch; // 8
+constexpr int kBT = kMaxStepBatch;    // 8
+constexpr int kPF = kMaxPrefillBatch; // 64
 
 inline int kv_source(int il) {
     int s = -1;
@@ -308,12 +311,24 @@ struct CardState {
     void* ex_hq = nullptr;      // q8_1 of kBT * n_ff_exp
     float* ex_out_tmp = nullptr;// [kBT * n_embd]
     void* ex_grp_scr = nullptr; // scratch for native_expert_grouped
-    // Device plan buffers for native_expert_grouped (max kBT * 8 groups & entries)
+    // Device plan buffers for native_expert_grouped (sized for up to kPF * 8 entries & 384 groups)
     unsigned long long* d_grp_ptr = nullptr;
     int32_t* d_grp_start = nullptr;
     int32_t* d_n_groups = nullptr;
     int32_t* d_ent_dst = nullptr;
     int32_t* d_ent_tok = nullptr;
+
+    // Chunked prefill buffers (kPF = 64 tokens, ~32 MiB/GPU)
+    float* pf_x = nullptr;          // [kPF * 4 * n_embd]
+    float* pf_x2 = nullptr;         // [kPF * 4 * n_embd]
+    float* pf_normed = nullptr;     // [kPF * n_embd]
+    float* pf_sh_out = nullptr;     // [kPF * n_embd]
+    float* pf_coef_f[2] = {nullptr, nullptr}; // [kPF * 24]
+    int32_t* pf_rids = nullptr;     // [kPF * 8]
+    float* pf_rw = nullptr;         // [kPF * 8]
+    void* pf_xq = nullptr;          // q8_1 of kPF * n_embd
+    float* pf_ex_rows = nullptr;    // [kPF * 8 * n_embd]
+    void* pf_ex_grp_scr = nullptr;  // scratch for native_expert_grouped (kPF * 8 entries)
 
     // Engram scratch
     float* erow_d = nullptr;    // [kBT * n_cols * 256]
@@ -406,11 +421,11 @@ struct Ds41Engine::Impl {
     float* h_x = nullptr;           // pinned [kBT * n_embd]
     int32_t* h_ids = nullptr;       // pinned [kBT * 8]
     float* h_cpu_rows = nullptr;    // pinned [kBT * 8 * n_embd]
-    float* h_xfer_x = nullptr;      // pinned [kBT * 4 * n_embd]
-    float* h_xfer_coef = nullptr;   // pinned [kBT * 24]
-    std::vector<uint8_t> h_act;     // [kBT * act_bytes]
-    std::vector<float> h_ff_buf;    // [kBT * 8 * n_ff_exp]
-    std::vector<uint8_t> h_hq_buf;  // [kBT * 8 * h_bytes]
+    float* h_xfer_x = nullptr;      // pinned [kPF * 4 * n_embd]
+    float* h_xfer_coef = nullptr;   // pinned [kPF * 24]
+    std::vector<uint8_t> h_act;     // [kPF * act_bytes]
+    std::vector<float> h_ff_buf;    // [kPF * 8 * n_ff_exp]
+    std::vector<uint8_t> h_hq_buf;  // [kPF * 8 * h_bytes]
 
     // Target-layer feature capture for DSpark
     std::vector<int> feat_layers;
@@ -452,11 +467,53 @@ struct Ds41Engine::Impl {
 };
 
 Ds41Engine::Ds41Engine() : impl_(std::make_unique<Impl>()) {}
-Ds41Engine::~Ds41Engine() = default;
+Ds41Engine::~Ds41Engine() {
+    if (impl_ && impl_->dynamic_swaps > 0 && !cfg_.user_profile_path.empty()) {
+        (void) save_user_profile(cfg_.user_profile_path);
+    }
+}
 
 void Ds41Engine::set_feature_layers(const std::vector<int>& layers) {
     impl_->feat_layers = layers;
-    impl_->h_feat_cap.assign((size_t) kBT * layers.size() * (size_t) pack_.geo.n_embd, 0.f);
+    impl_->h_feat_cap.assign((size_t) kPF * layers.size() * (size_t) pack_.geo.n_embd, 0.f);
+}
+
+bool Ds41Engine::save_user_profile(const std::string& path) const {
+    if (path.empty() || !impl_ || impl_->exp_score.empty()) return false;
+    const Geometry& g = pack_.geo;
+    // Ensure parent directory exists
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0) {
+        std::string dir = path.substr(0, slash);
+        for (size_t i = 1; i <= dir.size(); ++i) {
+            if (i == dir.size() || dir[i] == '/') {
+                (void) ::mkdir(dir.substr(0, i).c_str(), 0755);
+            }
+        }
+    }
+    const uint32_t total_pairs = (uint32_t) (g.n_layers * g.n_expert);
+    const uint32_t hdr[5] = {0x50524F46u, (uint32_t) g.n_layers, (uint32_t) g.n_expert, 1u, total_pairs};
+    std::vector<uint16_t> pairs;
+    pairs.reserve((size_t) total_pairs * 2);
+    std::vector<int> idx((size_t) g.n_expert);
+    for (int il = 0; il < g.n_layers; ++il) {
+        for (int e = 0; e < g.n_expert; ++e) idx[(size_t) e] = e;
+        std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+            return impl_->exp_score[(size_t) il][(size_t) a] > impl_->exp_score[(size_t) il][(size_t) b];
+        });
+        for (int e : idx) {
+            pairs.push_back((uint16_t) il);
+            pairs.push_back((uint16_t) e);
+        }
+    }
+    const std::string tmp = path + ".tmp";
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char*>(pairs.data()), (std::streamsize) (pairs.size() * sizeof(uint16_t)));
+    ofs.close();
+    if (!ofs) return false;
+    return ::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
 const float* Ds41Engine::captured_features() const {
@@ -711,11 +768,24 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
         if (!cs.dalloc(&cs.ex_hq, strata::kernels::native_q8_1_bytes(g.n_ff_exp, kBT), err)) return false;
         if (!cs.dalloc((void**) &cs.ex_out_tmp, kBT * n * 4, err)) return false;
         if (!cs.dalloc(&cs.ex_grp_scr, strata::kernels::native_expert_scratch_bytes(kBT * 8, g.n_ff_exp), err)) return false;
-        if (!cs.dalloc((void**) &cs.d_grp_ptr, (size_t) (kBT * 8) * sizeof(unsigned long long), err)) return false;
-        if (!cs.dalloc((void**) &cs.d_grp_start, (size_t) (kBT * 8 + 8) * sizeof(int32_t), err)) return false;
+        if (!cs.dalloc((void**) &cs.d_grp_ptr, (size_t) g.n_expert * sizeof(unsigned long long), err)) return false;
+        if (!cs.dalloc((void**) &cs.d_grp_start, (size_t) (g.n_expert + 8) * sizeof(int32_t), err)) return false;
         if (!cs.dalloc((void**) &cs.d_n_groups, 8 * sizeof(int32_t), err)) return false;
-        if (!cs.dalloc((void**) &cs.d_ent_dst, (size_t) (kBT * 8) * sizeof(int32_t), err)) return false;
-        if (!cs.dalloc((void**) &cs.d_ent_tok, (size_t) (kBT * 8) * sizeof(int32_t), err)) return false;
+        if (!cs.dalloc((void**) &cs.d_ent_dst, (size_t) (kPF * 8) * sizeof(int32_t), err)) return false;
+        if (!cs.dalloc((void**) &cs.d_ent_tok, (size_t) (kPF * 8) * sizeof(int32_t), err)) return false;
+
+        // Chunked prefill buffers (kPF = 64 tokens, ~32 MiB/GPU)
+        if (!cs.dalloc((void**) &cs.pf_x, (size_t) kPF * 4 * n * 4, err)) return false;
+        if (!cs.dalloc((void**) &cs.pf_x2, (size_t) kPF * 4 * n * 4, err)) return false;
+        if (!cs.dalloc((void**) &cs.pf_normed, (size_t) kPF * n * 4, err)) return false;
+        if (!cs.dalloc((void**) &cs.pf_sh_out, (size_t) kPF * n * 4, err)) return false;
+        if (!cs.dalloc((void**) &cs.pf_coef_f[0], (size_t) kPF * kHcCoef * 4, err)) return false;
+        if (!cs.dalloc((void**) &cs.pf_coef_f[1], (size_t) kPF * kHcCoef * 4, err)) return false;
+        if (!cs.dalloc((void**) &cs.pf_rids, (size_t) kPF * 8 * 4, err)) return false;
+        if (!cs.dalloc((void**) &cs.pf_rw, (size_t) kPF * 8 * 4, err)) return false;
+        if (!cs.dalloc(&cs.pf_xq, strata::kernels::native_q8_1_bytes(g.n_embd, kPF), err)) return false;
+        if (!cs.dalloc((void**) &cs.pf_ex_rows, (size_t) kPF * 8 * n * 4, err)) return false;
+        if (!cs.dalloc(&cs.pf_ex_grp_scr, strata::kernels::native_expert_scratch_bytes(kPF * 8, g.n_ff_exp), err)) return false;
 
         if (!cs.dalloc((void**) &cs.erow_d, (size_t) kBT * n_cols * 256 * 4, err)) return false;
         if (!cs.dalloc(&cs.erow_q8, strata::kernels::native_q8_1_bytes(n_cols * 256, kBT), err)) return false;
@@ -737,30 +807,30 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
 
     std::vector<std::vector<int>> rank_of((size_t) g.n_layers, std::vector<int>((size_t) g.n_expert, -1));
     bool has_profile = false;
-    if (!cfg.profile_path.empty()) {
+    auto try_load_profile = [&](const std::string& ppath, const char* tag) -> bool {
+        if (ppath.empty()) return false;
         std::vector<uint8_t> praw;
         std::string perr;
-        if (read_range(FileRange{cfg.profile_path}, praw, perr) && praw.size() >= 20) {
-            uint32_t hdr[5] = {};
-            std::memcpy(hdr, praw.data(), 20);
-            if ((int) hdr[1] == g.n_layers && (int) hdr[2] == g.n_expert &&
-                praw.size() >= 20 + (size_t) hdr[4] * 4) {
-                std::vector<int> next_r((size_t) g.n_layers, 0);
-                const uint16_t* pairs = reinterpret_cast<const uint16_t*>(praw.data() + 20);
-                for (uint32_t i = 0; i < hdr[4]; ++i) {
-                    const int l = pairs[i * 2], e = pairs[i * 2 + 1];
-                    if (l >= 0 && l < g.n_layers && e >= 0 && e < g.n_expert && rank_of[(size_t) l][(size_t) e] < 0)
-                        rank_of[(size_t) l][(size_t) e] = next_r[(size_t) l]++;
-                }
-                for (int l = 0; l < g.n_layers; ++l)
-                    for (int e = 0; e < g.n_expert; ++e)
-                        if (rank_of[(size_t) l][(size_t) e] < 0) rank_of[(size_t) l][(size_t) e] = next_r[(size_t) l]++;
-                has_profile = true;
-                std::fprintf(stderr, "[ds41] Loaded hot-expert routing profile: %s (%u ranked pairs)\n",
-                             cfg.profile_path.c_str(), hdr[4]);
-            }
+        if (!read_range(FileRange{ppath}, praw, perr) || praw.size() < 20) return false;
+        uint32_t hdr[5] = {};
+        std::memcpy(hdr, praw.data(), 20);
+        if ((int) hdr[1] != g.n_layers || (int) hdr[2] != g.n_expert || praw.size() < 20 + (size_t) hdr[4] * 4)
+            return false;
+        std::vector<int> next_r((size_t) g.n_layers, 0);
+        const uint16_t* pairs = reinterpret_cast<const uint16_t*>(praw.data() + 20);
+        for (uint32_t i = 0; i < hdr[4]; ++i) {
+            const int l = pairs[i * 2], e = pairs[i * 2 + 1];
+            if (l >= 0 && l < g.n_layers && e >= 0 && e < g.n_expert && rank_of[(size_t) l][(size_t) e] < 0)
+                rank_of[(size_t) l][(size_t) e] = next_r[(size_t) l]++;
         }
-    }
+        for (int l = 0; l < g.n_layers; ++l)
+            for (int e = 0; e < g.n_expert; ++e)
+                if (rank_of[(size_t) l][(size_t) e] < 0) rank_of[(size_t) l][(size_t) e] = next_r[(size_t) l]++;
+        std::fprintf(stderr, "[ds41] Loaded %s routing profile: %s (%u ranked pairs)\n", tag, ppath.c_str(), hdr[4]);
+        return true;
+    };
+    has_profile = try_load_profile(cfg.user_profile_path, "user-learned");
+    if (!has_profile) has_profile = try_load_profile(cfg.profile_path, "hot-expert");
     if (!has_profile) {
         for (int l = 0; l < g.n_layers; ++l)
             for (int e = 0; e < g.n_expert; ++e) rank_of[(size_t) l][(size_t) e] = e;
@@ -909,20 +979,20 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
             return false;
     }
 
-    // 7. Start CPU worker pool & PINNED host staging buffers
+    // 7. Start CPU worker pool & PINNED host staging buffers (sized for kPF = 64 prefill chunks)
     impl_->pool.start(cfg.cpu_threads);
     const size_t n = (size_t) g.n_embd;
-    if (!impl_->palloc((void**) &impl_->h_x, kBT * n * 4, err)) return false;
-    if (!impl_->palloc((void**) &impl_->h_ids, kBT * 8 * 4, err)) return false;
-    if (!impl_->palloc((void**) &impl_->h_cpu_rows, kBT * 8 * n * 4, err)) return false;
-    if (!impl_->palloc((void**) &impl_->h_xfer_x, kBT * 4 * n * 4, err)) return false;
-    if (!impl_->palloc((void**) &impl_->h_xfer_coef, kBT * kHcCoef * 4, err)) return false;
+    if (!impl_->palloc((void**) &impl_->h_x, (size_t) kPF * n * 4, err)) return false;
+    if (!impl_->palloc((void**) &impl_->h_ids, (size_t) kPF * 8 * 4, err)) return false;
+    if (!impl_->palloc((void**) &impl_->h_cpu_rows, (size_t) kPF * 8 * n * 4, err)) return false;
+    if (!impl_->palloc((void**) &impl_->h_xfer_x, (size_t) kPF * 4 * n * 4, err)) return false;
+    if (!impl_->palloc((void**) &impl_->h_xfer_coef, (size_t) kPF * kHcCoef * 4, err)) return false;
     if (impl_->h_swap_bytes > 0) {
         if (!impl_->palloc((void**) &impl_->h_swap_buf, impl_->h_swap_bytes, err)) return false;
     }
-    impl_->h_act.resize((size_t) kBT * strata::kernels::cpu::native_act_bytes_for(g.n_embd));
-    impl_->h_ff_buf.resize((size_t) kBT * 8 * (size_t) g.n_ff_exp);
-    impl_->h_hq_buf.resize((size_t) kBT * 8 * strata::kernels::cpu::native_act_bytes_for(g.n_ff_exp));
+    impl_->h_act.resize((size_t) kPF * strata::kernels::cpu::native_act_bytes_for(g.n_embd));
+    impl_->h_ff_buf.resize((size_t) kPF * 8 * (size_t) g.n_ff_exp);
+    impl_->h_hq_buf.resize((size_t) kPF * 8 * strata::kernels::cpu::native_act_bytes_for(g.n_ff_exp));
 
     stats_.load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
@@ -1344,6 +1414,8 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                                                            impl_->h_act.data() + (size_t) t * act_stride);
                 });
             }
+            // Sort cpu_grps by descending nt (Longest Processing Time first -> optimal thread load balance)
+            std::sort(cpu_grps, cpu_grps + n_cpu, [](const ExpGroup& a, const ExpGroup& b) { return a.nt > b.nt; });
             // Compute base slot offsets per cpu group
             int grp_off[kBT * 8];
             int total_cpu_slots = 0;
@@ -1351,7 +1423,7 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                 grp_off[ci] = total_cpu_slots;
                 total_cpu_slots += cpu_grps[ci].nt;
             }
-            // Fine-grained 256-row chunks (9 chunks/expert) keep all CPU threads saturated even with uneven nt
+            // Fine-grained 256-row chunks (9 chunks/expert) + LPT order keep all 12 CPU threads saturated with zero tail stall
             constexpr int kGuChunk = 256;
             const int gu_chunks = (g.n_ff_exp + kGuChunk - 1) / kGuChunk;
             impl_->pool.run(n_cpu * gu_chunks, [&](int tid) {
@@ -1471,7 +1543,7 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                 const float sc = impl_->exp_score[(size_t) il][(size_t) e];
                 if (sc < min_v) { min_v = sc; ev = e; }
             }
-            if (ev >= 0 && c_score >= min_v + 2.0f) {
+            if (ev >= 0 && c_score >= min_v + 1.5f) {
                 cands[n_cand++] = {il, ec, ev, c_score - min_v};
             }
         }
@@ -1495,9 +1567,488 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                 loc_v.on_gpu = false;
                 loc_c.on_gpu = true;
                 ++impl_->dynamic_swaps;
+                stats_.dynamic_swaps = impl_->dynamic_swaps;
             }
         }
     }
+    if ((impl_->step_counter & 255u) == 0 && impl_->dynamic_swaps > 0 && !cfg_.user_profile_path.empty()) {
+        (void) save_user_profile(cfg_.user_profile_path);
+    }
+    return true;
+}
+
+bool Ds41Engine::prefill_chunk(const int32_t* tokens, int T, int64_t pos0, bool want_last_logits, int32_t* last_tok,
+                               float* last_logits, std::string& err) {
+    if (T <= kBT) {
+        int32_t out_toks[kBT] = {};
+        std::vector<float> tmp_logits;
+        if (want_last_logits && last_logits && T > 1) tmp_logits.resize((size_t) T * pack_.geo.n_vocab);
+        if (!step_batch(tokens, T, pos0, want_last_logits,
+                        (want_last_logits && last_tok) ? out_toks : nullptr,
+                        (want_last_logits && last_logits) ? (T > 1 ? tmp_logits.data() : last_logits) : nullptr, err)) {
+            return false;
+        }
+        if (T > 1) commit_window(pos0 + T);
+        if (want_last_logits && last_tok) *last_tok = out_toks[T - 1];
+        if (want_last_logits && last_logits && T > 1) {
+            std::memcpy(last_logits, tmp_logits.data() + (size_t) (T - 1) * pack_.geo.n_vocab,
+                        (size_t) pack_.geo.n_vocab * sizeof(float));
+        }
+        return true;
+    }
+
+    const Geometry& g = pack_.geo;
+    if (T > kPF || pos0 < 0 || pos0 + T > cfg_.max_context) {
+        err = "ds41: prefill_chunk T/pos out of range";
+        return false;
+    }
+    if (impl_->win_n > 0) commit_window(pos0);
+    if ((int64_t) impl_->tok_hist.size() < pos0 + T) impl_->tok_hist.resize((size_t) (pos0 + T), 0);
+    for (int t = 0; t < T; ++t) impl_->tok_hist[(size_t) (pos0 + t)] = tokens[t];
+
+    // 1. Dequantize T token embeddings -> Card 0 pf_normed -> broadcast_streams into pf_x
+    for (int t = 0; t < T; ++t) {
+        if (!embedding_row(tokens[t], impl_->h_x + (size_t) t * g.n_embd, err)) return false;
+    }
+    CardState* cs = &impl_->card[0];
+    (void) cudaSetDevice(cs->dev);
+    (void) cudaMemcpyAsync(cs->pf_normed, impl_->h_x, (size_t) T * g.n_embd * 4, cudaMemcpyHostToDevice, cs->stream);
+    broadcast_streams(cs->pf_normed, cs->pf_x, T, g.n_embd, cs->stream);
+
+    HcArgs hca;
+    hca.n_embd = g.n_embd;
+    hca.rms_eps = 1e-20f;
+    hca.hc_eps = g.hc_eps;
+    hca.sinkhorn_iters = g.sinkhorn_iters;
+
+    RouterArgs ra;
+    ra.n_expert = g.n_expert;
+    ra.n_embd = g.n_embd;
+    ra.k = g.n_used;
+    ra.weight_scale = g.weight_scale;
+    ra.gate = RouterGate::SqrtSoftplus;
+
+    const auto dense_mv = [&](const DevTensor& w, const float* x_in, void* q8_buf, float* y_out, int n_in, int n_out, int nt, cudaStream_t st) {
+        strata::kernels::native_quantize_q8_1(x_in, q8_buf, n_in, nt, st);
+        strata::kernels::native_mmvq(w.type, w.ptr, q8_buf, y_out, n_in, n_out, nt, st);
+    };
+
+    const size_t q8_row_bytes = strata::kernels::native_q8_1_bytes(g.n_embd, 1);
+    const int K = g.n_used;
+
+    // 2. Layer loop (0 .. n_layers - 1)
+    for (int il = 0; il < g.n_layers; ++il) {
+        const int c = impl_->card_of(il);
+        if (il > 0 && c != impl_->card_of(il - 1)) {
+            CardState& prev = impl_->card[c - 1];
+            CardState& next = impl_->card[c];
+            (void) cudaSetDevice(prev.dev);
+            (void) cudaMemcpyAsync(impl_->h_xfer_x, prev.pf_x, (size_t) T * 4 * g.n_embd * 4, cudaMemcpyDeviceToHost, prev.stream);
+            (void) cudaMemcpyAsync(impl_->h_xfer_coef, prev.pf_coef_f[(il - 1) & 1], (size_t) T * kHcCoef * 4, cudaMemcpyDeviceToHost, prev.stream);
+            (void) cudaStreamSynchronize(prev.stream);
+
+            (void) cudaSetDevice(next.dev);
+            (void) cudaMemcpyAsync(next.pf_x, impl_->h_xfer_x, (size_t) T * 4 * g.n_embd * 4, cudaMemcpyHostToDevice, next.stream);
+            (void) cudaMemcpyAsync(next.pf_coef_f[(il - 1) & 1], impl_->h_xfer_coef, (size_t) T * kHcCoef * 4, cudaMemcpyHostToDevice, next.stream);
+        }
+        cs = &impl_->card[c];
+        (void) cudaSetDevice(cs->dev);
+        cudaStream_t st = cs->stream;
+
+        // 2a. Engram lookup from DDR5 RAM (in tiles of kBT = 8)
+        if (pack_.engram.present) {
+            const auto& el = pack_.engram.layers;
+            for (size_t ek = 0; ek < el.size(); ++ek) {
+                if (el[ek] != il) continue;
+                const int n_prev = pack_.engram.hash.n_gram - 1;
+                const int ncols = pack_.engram.hash.n_cols();
+                const DevTensor* kvw = impl_->tensor(il, "engram_kv.weight");
+                const DevTensor* gw = impl_->tensor(il, "engram_gate.weight");
+                EngramArgs ea{g.n_embd, g.rms_eps};
+                for (int t0 = 0; t0 < T; t0 += kBT) {
+                    const int nt = std::min(kBT, T - t0);
+                    int32_t prev_toks[8] = {};
+                    const int64_t p_t0 = pos0 + t0;
+                    for (int s = 0; s < n_prev; ++s) {
+                        const int64_t p = p_t0 - (n_prev - s);
+                        prev_toks[s] = p >= 0 ? impl_->tok_hist[(size_t) p] : 0;
+                    }
+                    engram_hash(pack_.engram.hash, (int) ek, tokens + t0, nt, p_t0, p_t0 == 0 ? nullptr : prev_toks, impl_->engram_ids.data());
+                    for (int r = 0; r < nt * ncols; ++r) {
+                        const uint8_t* raw_row = impl_->engram_ram.ptr + (uint64_t) impl_->engram_ids[(size_t) r] * pack_.engram.row_bytes;
+                        engram_row_f32(pack_.engram.type, 256, raw_row, impl_->engram_row_buf + (size_t) r * 256);
+                    }
+                    (void) cudaMemcpyAsync(cs->erow_d, impl_->engram_row_buf, (size_t) nt * ncols * 256 * 4, cudaMemcpyHostToDevice, st);
+                    dense_mv(*kvw, cs->erow_d, cs->erow_q8, cs->ekv, ncols * 256, 5 * g.n_embd, nt, st);
+                    engram_apply(cs->ekv, (const float*) gw->ptr, nullptr, nt, ea, cs->pf_x + (size_t) t0 * 4 * g.n_embd, st);
+                    if (il == 0) {
+                        for (int t = 0; t < nt; ++t) {
+                            copy_rows(cs->pf_x + (size_t) (t0 + t) * 4 * g.n_embd,
+                                      cs->pf_normed + (size_t) (t0 + t) * g.n_embd, g.n_embd, st);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Capture DSpark target layer features (in tiles of kBT = 8)
+        const int fslot = impl_->feature_slot(il);
+        if (fslot >= 0) {
+            const size_t ff = impl_->feat_layers.size() * (size_t) g.n_embd;
+            for (int t0 = 0; t0 < T; t0 += kBT) {
+                const int nt = std::min(kBT, T - t0);
+                dspark_hc_mean(cs->pf_x + (size_t) t0 * 4 * g.n_embd, nt, g.n_embd, cs->feat_tmp, g.n_embd, st);
+                for (int t = 0; t < nt; ++t) {
+                    (void) cudaMemcpyAsync(impl_->h_feat_cap.data() + (size_t) (t0 + t) * ff + (size_t) fslot * g.n_embd,
+                                           cs->feat_tmp + (size_t) t * g.n_embd,
+                                           (size_t) g.n_embd * 4, cudaMemcpyDeviceToHost, st);
+                }
+            }
+        }
+
+        // 2b + 2c + 2d. Attention, mHC, Router & Shared Expert in sequential 8-token tiles
+        const int ratio = g.compress_ratio[(size_t) il];
+        const int kind = ratio ? 1 : 0;
+        const int ks = ratio ? kv_source(il) : -1;
+        const DevTensor* wkv = impl_->tensor(il, "attn_kv.weight");
+        const DevTensor* qa = impl_->tensor(il, "attn_q_a.weight");
+        const DevTensor* qb = impl_->tensor(il, "attn_q_b.weight");
+        const DevTensor* oa = impl_->tensor(il, "attn_output_a.weight");
+        const DevTensor* ob = impl_->tensor(il, "attn_output_b.weight");
+        const DevTensor* gate = impl_->tensor(il, "ffn_gate_inp.weight");
+        const DevTensor* bias = impl_->tensor(il, "exp_probs_b.bias");
+        const DevTensor* sg = impl_->tensor(il, "ffn_gate_shexp.weight");
+        const DevTensor* su = impl_->tensor(il, "ffn_up_shexp.weight");
+        const DevTensor* sd = impl_->tensor(il, "ffn_down_shexp.weight");
+        QPathWeights qw{qa->ptr, qa->type, (const float*) impl_->tensor(il, "attn_q_a_norm.weight")->ptr,
+                        qb->ptr, qb->type, g.rms_eps};
+
+        for (int t0 = 0; t0 < T; t0 += kBT) {
+            const int nt = std::min(kBT, T - t0);
+            float* x_tile = cs->pf_x + (size_t) t0 * 4 * g.n_embd;
+            float* x2_tile = cs->pf_x2 + (size_t) t0 * 4 * g.n_embd;
+            float* norm_tile = cs->pf_normed + (size_t) t0 * g.n_embd;
+            float* coef_f_tile = cs->pf_coef_f[il & 1] + (size_t) t0 * kHcCoef;
+
+            if (il > 0) {
+                hc_pre_rms_norm(x_tile, cs->pf_coef_f[(il - 1) & 1] + (size_t) t0 * kHcCoef, kHcCoef,
+                                (const float*) impl_->tensor(il, "attn_norm.weight")->ptr,
+                                nt, g.n_embd, g.rms_eps, nullptr, cs->normed, st);
+            } else {
+                rms_norm(norm_tile, (const float*) impl_->tensor(il, "attn_norm.weight")->ptr,
+                         nt, g.n_embd, g.rms_eps, cs->normed, st);
+            }
+            hc_mixes(x_tile, (const float*) impl_->tensor(il, "hc_attn_fn.weight")->ptr,
+                     (const float*) impl_->tensor(il, "hc_attn_scale.weight")->ptr,
+                     (const float*) impl_->tensor(il, "hc_attn_base.weight")->ptr,
+                     nt, hca, cs->hc_ws, cs->coef_a, st);
+
+            int32_t hpos[4 * kMaxT] = {};
+            for (int t = 0; t < nt; ++t) {
+                const int32_t p32 = (int32_t) (pos0 + t0 + t);
+                const int32_t wstart = std::max<int32_t>(0, p32 - (kWindow - 1));
+                hpos[t] = p32;
+                hpos[kMaxT + t] = wstart;
+                hpos[2 * kMaxT + t] = p32 - wstart + 1;
+                hpos[3 * kMaxT + t] = ratio ? (p32 + 1) / ratio : 0;
+            }
+            put_words(hpos, cs->dpos, 4 * kMaxT, st);
+
+            strata::kernels::native_quantize_q8_1(cs->normed, cs->xq, g.n_embd, nt, st);
+            strata::kernels::native_mmvq(wkv->type, wkv->ptr, cs->xq, cs->kvraw, g.n_embd, kLatent, nt, st);
+            kv_window(cs->kvraw, (const float*) impl_->tensor(il, "attn_kv_a_norm.weight")->ptr,
+                      cs->dpos, nt, g.rms_eps, cs->freq[kind], nullptr, impl_->ring[il], cfg_.kv_format, st);
+
+            if (ratio && ks == il) {
+                CompressArgs ca;
+                ca.ratio = ratio;
+                ca.format = cfg_.kv_format;
+                ca.rms_eps = g.rms_eps;
+                ca.n_embd = g.n_embd;
+                ca.w_kv = (const uint16_t*) impl_->tensor(il, "attn_compressor_kv.weight")->ptr;
+                ca.w_gate = ratio == 2 ? (const uint16_t*) impl_->tensor(il, "attn_compressor_gate.weight")->ptr : nullptr;
+                ca.norm_w = (const float*) impl_->tensor(il, "attn_compressor_norm.weight")->ptr;
+                const DevTensor* ik = impl_->tensor(il, "indexer.attn_k.weight");
+                const DevTensor* ikn = impl_->tensor(il, "indexer.k_norm.weight");
+                ca.w_idx_k = ik ? (const uint16_t*) ik->ptr : nullptr;
+                ca.idx_k_norm_w = ikn ? (const float*) ikn->ptr : nullptr;
+                ca.rope_freq = cs->freq[1];
+                ca.state_kv = impl_->st_kv[il];
+                ca.state_score = impl_->st_sc[il];
+                ca.comp_kv = impl_->comp_kv[il];
+                ca.comp_ik = impl_->comp_ik[il];
+                compress(ca, cs->normed, cs->dpos, nt, cs->cws, st);
+            }
+
+            q_latent(cs->xq, qw, nt, cs->qr, cs->xq2, st);
+
+            if (ratio && index_source(il) == il) {
+                IndexerArgs ia;
+                ia.mode = index_mode(il);
+                ia.ratio = ratio;
+                ia.format = cfg_.kv_format;
+                ia.n_embd = g.n_embd;
+                ia.n_comp = cfg_.max_context / ratio + 1;
+                ia.w_q = (const uint16_t*) impl_->tensor(il, "indexer.attn_q_b.weight")->ptr;
+                ia.w_proj = (const uint16_t*) impl_->tensor(il, "indexer.proj.weight")->ptr;
+                ia.rope_freq = cs->freq[1];
+                ia.comp_ik = impl_->comp_ik[ks];
+                ia.cand_ids = cs->cand_ids;
+                ia.cand_n = cs->cand_n;
+                ia.out_ids = cs->idx_ids;
+                ia.out_n = cs->idx_n;
+                indexer_select(ia, cs->qr, cs->normed, cs->dpos, nt, cs->iws, st);
+            }
+
+            q_heads(qw, nt, cs->dpos, cs->rope[kind], cs->xq2, cs->q, st);
+
+            MqaArgs ma;
+            ma.n_tokens = nt;
+            ma.q = cs->q;
+            ma.win = impl_->ring[il];
+            ma.win_type = cfg_.kv_format == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+            ma.win_cap = kWindowSlots;
+            ma.win_start = cs->dpos + kMaxT;
+            ma.win_n = cs->dpos + 2 * kMaxT;
+            if (ratio) {
+                ma.comp = impl_->comp_kv[ks];
+                ma.comp_type = cfg_.kv_format == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
+                ma.sel = cs->idx_ids;
+                ma.n_sel = kTopK;
+                ma.comp_limit = cs->dpos + 3 * kMaxT;
+            }
+            ma.sinks = (const float*) impl_->tensor(il, "attn_sinks.weight")->ptr;
+            ma.pos = cs->dpos;
+            ma.rope = cs->rope[kind];
+            ma.xq_out = cs->xq;
+            sparse_mqa(ma, cs->mws, st);
+
+            attn_out_q8(cs->xq, AttnOutWeights{oa->ptr, oa->type, ob->ptr, ob->type}, nt, cs->xq, cs->oa, cs->attn_out, st);
+            hc_post(cs->attn_out, x_tile, cs->coef_a, kHcCoef, nt, g.n_embd, x2_tile, st);
+
+            // FFN mHC mixes + FFN norm + router
+            hc_mixes(x2_tile, (const float*) impl_->tensor(il, "hc_ffn_fn.weight")->ptr,
+                     (const float*) impl_->tensor(il, "hc_ffn_scale.weight")->ptr,
+                     (const float*) impl_->tensor(il, "hc_ffn_base.weight")->ptr,
+                     nt, hca, cs->hc_ws, coef_f_tile, st);
+            hc_pre_rms_norm(x2_tile, cs->coef_a, kHcCoef, (const float*) impl_->tensor(il, "ffn_norm.weight")->ptr,
+                            nt, g.n_embd, g.rms_eps, nullptr, norm_tile, st);
+
+            if (gate->type == 30) {
+                router_bf16(norm_tile, (const uint16_t*) gate->ptr, bias ? (const float*) bias->ptr : nullptr,
+                            nt, ra, cs->rlogits, cs->pf_rids + (size_t) t0 * K, cs->pf_rw + (size_t) t0 * K, st);
+            } else {
+                router(norm_tile, (const float*) gate->ptr, bias ? (const float*) bias->ptr : nullptr,
+                       nt, ra, cs->rlogits, cs->pf_rids + (size_t) t0 * K, cs->pf_rw + (size_t) t0 * K, st);
+            }
+
+            // Shared expert for this tile
+            void* xq_tile = (uint8_t*) cs->pf_xq + (size_t) t0 * q8_row_bytes;
+            strata::kernels::native_quantize_q8_1(norm_tile, xq_tile, g.n_embd, nt, st);
+            strata::kernels::native_mmvq(sg->type, sg->ptr, xq_tile, cs->sh_g, g.n_embd, g.n_ff_exp, nt, st);
+            strata::kernels::native_mmvq(su->type, su->ptr, xq_tile, cs->sh_u, g.n_embd, g.n_ff_exp, nt, st);
+            swiglu_clamped_q8_1(cs->sh_g, cs->sh_u, g.clamp_shexp[(size_t) il], cs->sh_q, nt * g.n_ff_exp, st);
+            strata::kernels::native_mmvq(sd->type, sd->ptr, cs->sh_q, cs->pf_sh_out + (size_t) t0 * g.n_embd,
+                                         g.n_ff_exp, g.n_embd, nt, st);
+        }
+
+        // Single D2H of all T * K router IDs and T normed activations
+        (void) cudaMemcpyAsync(impl_->h_ids, cs->pf_rids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, st);
+        (void) cudaMemcpyAsync(impl_->h_x, cs->pf_normed, (size_t) T * g.n_embd * 4, cudaMemcpyDeviceToHost, st);
+        (void) cudaEventRecord(cs->ev_route, st);
+        (void) cudaEventSynchronize(cs->ev_route);
+
+        // Group ALL T * K routed requests across the entire 64-token chunk by unique expert ID!
+        struct PfExpGroup {
+            int expert = 0;
+            int nt = 0;
+            int toks[kPF];
+            int slots[kPF];
+        };
+        std::vector<PfExpGroup> gpu_grps, cpu_grps;
+        std::vector<int> exp_to_idx((size_t) g.n_expert, -1);
+        gpu_grps.reserve(256);
+        cpu_grps.reserve(256);
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                const int slot = t * K + k;
+                const int e = impl_->h_ids[slot];
+                const auto& loc = impl_->eloc[(size_t) il][(size_t) e];
+                impl_->exp_score[(size_t) il][(size_t) e] += 1.0f;
+                if (loc.on_gpu) ++stats_.gpu_expert_hits;
+                else ++stats_.ram_expert_hits;
+                auto& vec = loc.on_gpu ? gpu_grps : cpu_grps;
+                int idx = exp_to_idx[(size_t) e];
+                if (idx < 0) {
+                    idx = (int) vec.size();
+                    exp_to_idx[(size_t) e] = idx;
+                    vec.push_back(PfExpGroup{e, 0, {}, {}});
+                }
+                PfExpGroup& eg = vec[(size_t) idx];
+                eg.toks[eg.nt] = t;
+                eg.slots[eg.nt] = slot;
+                ++eg.nt;
+            }
+        }
+
+        const int n_gpu = (int) gpu_grps.size();
+        const int n_cpu = (int) cpu_grps.size();
+
+        // Launch ALL GPU-homed experts in ONE fused native_expert_grouped call!
+        if (n_gpu > 0) {
+            std::vector<bool> done((size_t) n_gpu, false);
+            std::vector<unsigned long long> h_grp_ptr((size_t) n_gpu);
+            std::vector<int32_t> h_grp_start((size_t) n_gpu + 8);
+            int32_t h_n_groups[8] = {};
+            std::vector<int32_t> h_ent_dst((size_t) T * K);
+            std::vector<int32_t> h_ent_tok((size_t) T * K);
+            int g_off = 0, s_off = 0, e_off = 0, b_idx = 0;
+            struct Bucket { int gu_t, d_t, g0, s0, e0, ng, ne, b; };
+            Bucket buckets[8];
+            int n_buckets = 0;
+
+            for (int i = 0; i < n_gpu; ++i) {
+                if (done[(size_t) i]) continue;
+                const auto& loc0 = impl_->eloc[(size_t) il][(size_t) gpu_grps[(size_t) i].expert];
+                const int gu_t = loc0.gu_type, d_t = loc0.d_type;
+                if (!strata::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp) || n_buckets >= 8) {
+                    done[(size_t) i] = true;
+                    const PfExpGroup& eg = gpu_grps[(size_t) i];
+                    for (int u = 0; u < eg.nt; ++u) {
+                        const void* xq_in = (const uint8_t*) cs->pf_xq + (size_t) eg.toks[u] * q8_row_bytes;
+                        strata::kernels::iq_mmvq(loc0.gu_type, loc0.ptr, xq_in, cs->ex_g, g.n_embd, g.n_ff_exp, 1, st);
+                        strata::kernels::iq_mmvq(loc0.gu_type, loc0.ptr + loc0.up_off, xq_in, cs->ex_u, g.n_embd, g.n_ff_exp, 1, st);
+                        swiglu_clamped_q8_1(cs->ex_g, cs->ex_u, g.clamp_exp[(size_t) il], cs->ex_hq, g.n_ff_exp, st);
+                        strata::kernels::iq_mmvq(loc0.d_type, loc0.ptr + loc0.down_off, cs->ex_hq,
+                                                 cs->pf_ex_rows + (size_t) eg.slots[u] * g.n_embd, g.n_ff_exp, g.n_embd, 1, st);
+                    }
+                    continue;
+                }
+                Bucket& bk = buckets[n_buckets++];
+                bk = {gu_t, d_t, g_off, s_off, e_off, 0, 0, b_idx++};
+                int local_e = 0;
+                for (int j = i; j < n_gpu; ++j) {
+                    if (done[(size_t) j]) continue;
+                    const auto& loc = impl_->eloc[(size_t) il][(size_t) gpu_grps[(size_t) j].expert];
+                    if (loc.gu_type != gu_t || loc.d_type != d_t) continue;
+                    done[(size_t) j] = true;
+                    const PfExpGroup& eg = gpu_grps[(size_t) j];
+                    h_grp_ptr[(size_t) g_off++] = reinterpret_cast<unsigned long long>(loc.ptr);
+                    h_grp_start[(size_t) s_off++] = local_e;
+                    for (int u = 0; u < eg.nt; ++u) {
+                        h_ent_dst[(size_t) e_off] = eg.slots[u];
+                        h_ent_tok[(size_t) e_off] = eg.toks[u];
+                        ++e_off;
+                        ++local_e;
+                    }
+                    ++bk.ng;
+                }
+                h_grp_start[(size_t) s_off++] = local_e;
+                bk.ne = local_e;
+                h_n_groups[bk.b] = bk.ng;
+            }
+            if (n_buckets > 0) {
+                (void) cudaMemcpyAsync(cs->d_grp_ptr, h_grp_ptr.data(), (size_t) g_off * sizeof(unsigned long long), cudaMemcpyHostToDevice, st);
+                (void) cudaMemcpyAsync(cs->d_grp_start, h_grp_start.data(), (size_t) s_off * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                (void) cudaMemcpyAsync(cs->d_n_groups, h_n_groups, (size_t) n_buckets * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                (void) cudaMemcpyAsync(cs->d_ent_dst, h_ent_dst.data(), (size_t) e_off * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                (void) cudaMemcpyAsync(cs->d_ent_tok, h_ent_tok.data(), (size_t) e_off * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                for (int bi = 0; bi < n_buckets; ++bi) {
+                    const Bucket& bk = buckets[bi];
+                    const auto lay = strata::kernels::native_expert_layout(bk.gu_t, bk.d_t, g.n_embd, g.n_ff_exp);
+                    strata::kernels::native_expert_grouped(
+                        lay, cs->d_grp_ptr + bk.g0, cs->d_grp_start + bk.s0, cs->d_n_groups + bk.b,
+                        cs->d_ent_dst + bk.e0, cs->d_ent_tok + bk.e0,
+                        bk.ng, bk.ne, cs->pf_xq, cs->pf_ex_grp_scr, cs->pf_ex_rows, st, bk.ng);
+                }
+            }
+        }
+
+        // SIMULTANEOUSLY compute all DDR5 RAM experts across the 64-token chunk (each expert read ONCE!)
+        if (n_cpu > 0) {
+            const auto t_cpu0 = std::chrono::steady_clock::now();
+            const auto& fmt = impl_->cpu_fmt[(size_t) il];
+            const size_t act_stride = fmt.act_bytes;
+            impl_->pool.run(T, [&](int t) {
+                strata::kernels::cpu::native_quant_act(fmt, impl_->h_x + (size_t) t * g.n_embd,
+                                                       impl_->h_act.data() + (size_t) t * act_stride);
+            });
+            std::sort(cpu_grps.begin(), cpu_grps.end(), [](const PfExpGroup& a, const PfExpGroup& b) { return a.nt > b.nt; });
+            std::vector<int> grp_off((size_t) n_cpu);
+            int total_cpu_slots = 0;
+            for (int ci = 0; ci < n_cpu; ++ci) {
+                grp_off[(size_t) ci] = total_cpu_slots;
+                total_cpu_slots += cpu_grps[(size_t) ci].nt;
+            }
+            // Fused GU + quant_h + Down per expert (0 intermediate barriers, L1-hot hidden vector!)
+            impl_->pool.run(n_cpu, [&](int ci) {
+                const PfExpGroup& eg = cpu_grps[(size_t) ci];
+                const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
+                const void* acts[kPF];
+                float* ffs[kPF];
+                const void* hqs[kPF];
+                float* outs[kPF];
+                for (int u = 0; u < eg.nt; ++u) {
+                    const int s_idx = grp_off[(size_t) ci] + u;
+                    acts[u] = impl_->h_act.data() + (size_t) eg.toks[u] * act_stride;
+                    ffs[u] = impl_->h_ff_buf.data() + (size_t) s_idx * g.n_ff_exp;
+                    hqs[u] = impl_->h_hq_buf.data() + (size_t) s_idx * fmt.h_bytes;
+                    outs[u] = impl_->h_cpu_rows + (size_t) s_idx * g.n_embd;
+                }
+                strata::kernels::cpu::native_gu_rows(fmt, loc.ptr, acts, eg.nt, ffs, 0, g.n_ff_exp);
+                for (int u = 0; u < eg.nt; ++u) {
+                    strata::kernels::cpu::native_quant_h(
+                        fmt, ffs[u], impl_->h_hq_buf.data() + (size_t) (grp_off[(size_t) ci] + u) * fmt.h_bytes);
+                }
+                strata::kernels::cpu::native_down_rows(fmt, loc.ptr, hqs, eg.nt, outs, 0, g.n_embd);
+            });
+            for (int ci = 0; ci < n_cpu; ++ci) {
+                const PfExpGroup& eg = cpu_grps[(size_t) ci];
+                for (int u = 0; u < eg.nt; ++u) {
+                    (void) cudaMemcpyAsync(cs->pf_ex_rows + (size_t) eg.slots[u] * g.n_embd,
+                                           impl_->h_cpu_rows + (size_t) (grp_off[(size_t) ci] + u) * g.n_embd,
+                                           (size_t) g.n_embd * 4, cudaMemcpyHostToDevice, st);
+                }
+            }
+            stats_.cpu_exp_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_cpu0).count();
+        }
+
+        // Weighted sum + hc_post in tiles of kBT = 8 -> pf_x
+        for (int t0 = 0; t0 < T; t0 += kBT) {
+            const int nt = std::min(kBT, T - t0);
+            WindowRowPtrs wrp{};
+            for (int s_i = 0; s_i < nt * K; ++s_i) {
+                wrp.p[s_i] = cs->pf_ex_rows + (size_t) (t0 * K + s_i) * g.n_embd;
+            }
+            weighted_sum_window(wrp, cs->pf_rw + (size_t) t0 * K, nt, K, g.n_embd, cs->ffn_sum, st,
+                                cs->pf_sh_out + (size_t) t0 * g.n_embd);
+            hc_post(cs->ffn_sum, cs->pf_x2 + (size_t) t0 * 4 * g.n_embd,
+                    cs->pf_coef_f[il & 1] + (size_t) t0 * kHcCoef, kHcCoef, nt, g.n_embd,
+                    cs->pf_x + (size_t) t0 * 4 * g.n_embd, st);
+        }
+    }
+
+    // 3. Head (only for the last token T - 1 if requested)
+    if (!want_last_logits || (!last_tok && !last_logits)) {
+        (void) cudaStreamSynchronize(cs->stream);
+        return true;
+    }
+
+    cudaStream_t st = cs->stream;
+    hc_pre(cs->pf_x + (size_t) (T - 1) * 4 * g.n_embd,
+           cs->pf_coef_f[(g.n_layers - 1) & 1] + (size_t) (T - 1) * kHcCoef,
+           kHcCoef, 1, g.n_embd, cs->cur, st);
+    rms_norm(cs->cur, (const float*) impl_->tensor("output_norm.weight")->ptr, 1, g.n_embd, g.rms_eps, cs->normed, st);
+    const DevTensor* head = impl_->tensor("output.weight");
+    dense_mv(*head, cs->normed, cs->xq, cs->logits, g.n_embd, g.n_vocab, 1, st);
+    if (last_tok) {
+        argmax_rows(cs->logits, 1, g.n_vocab, cs->argmax_d, cs->argmax_ws, st);
+        (void) cudaMemcpyAsync(last_tok, cs->argmax_d, 4, cudaMemcpyDeviceToHost, st);
+    }
+    if (last_logits) {
+        (void) cudaMemcpyAsync(last_logits, cs->logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost, st);
+    }
+    (void) cudaStreamSynchronize(st);
     return true;
 }
 
