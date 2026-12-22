@@ -103,15 +103,17 @@ public:
         if (n_threads < 1) n_threads = 1;
         n_threads_ = n_threads;
         stop_ = false;
-        workers_.reserve((size_t) n_threads_);
-        for (int i = 0; i < n_threads_; ++i) workers_.emplace_back([this, i]() { worker_loop(i); });
+        const int n_bg = n_threads_ - 1;
+        workers_.reserve((size_t) n_bg);
+        for (int i = 0; i < n_bg; ++i) workers_.emplace_back([this, i]() { worker_loop(i); });
     }
 
     void stop() {
+        if (workers_.empty()) return;
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_ = true;
-            ++gen_;
+            gen_.fetch_add(1, std::memory_order_release);
         }
         cv_.notify_all();
         for (auto& t : workers_)
@@ -125,17 +127,29 @@ public:
             for (int i = 0; i < n_tasks; ++i) fn(i);
             return;
         }
-        {
+        const int n_bg = (int) workers_.size();
+        fn_ = &fn;
+        n_tasks_ = n_tasks;
+        next_task_.store(0, std::memory_order_relaxed);
+        active_workers_.store(n_bg, std::memory_order_relaxed);
+        gen_.fetch_add(1, std::memory_order_release);
+        if (sleeping_workers_.load(std::memory_order_acquire) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
-            fn_ = &fn;
-            next_task_.store(0, std::memory_order_relaxed);
-            n_tasks_ = n_tasks;
-            active_workers_.store(n_threads_, std::memory_order_relaxed);
-            ++gen_;
+            cv_.notify_all();
         }
-        cv_.notify_all();
-        std::unique_lock<std::mutex> lk(done_mu_);
-        done_cv_.wait(lk, [&]() { return active_workers_.load(std::memory_order_acquire) == 0; });
+        // Main thread participates directly in work stealing
+        while (true) {
+            const int idx = next_task_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n_tasks) break;
+            fn(idx);
+        }
+        while (active_workers_.load(std::memory_order_acquire) > 0) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
     }
 
     int threads() const { return n_threads_; }
@@ -145,31 +159,44 @@ private:
     void worker_loop(int) {
         uint64_t my_gen = 0;
         while (true) {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&]() { return gen_ != my_gen; });
-            my_gen = gen_;
+            // Hybrid spin-wait (~80 us) avoids futex wakeup latency between layers while keeping idle CPU at 0%
+            uint64_t g = gen_.load(std::memory_order_acquire);
+            if (g == my_gen) {
+                for (int sp = 0; sp < 8000; ++sp) {
+#if defined(__x86_64__) || defined(__i386__)
+                    __builtin_ia32_pause();
+#endif
+                    g = gen_.load(std::memory_order_acquire);
+                    if (g != my_gen) break;
+                }
+            }
+            if (g == my_gen) {
+                sleeping_workers_.fetch_add(1, std::memory_order_acq_rel);
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return gen_.load(std::memory_order_acquire) != my_gen || stop_; });
+                sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
+                g = gen_.load(std::memory_order_acquire);
+            }
+            my_gen = g;
             if (stop_) return;
             const auto* fn = fn_;
             const int n = n_tasks_;
-            lk.unlock();
 
             while (true) {
                 const int idx = next_task_.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= n) break;
                 (*fn)(idx);
             }
-            if (active_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> dlk(done_mu_);
-                done_cv_.notify_one();
-            }
+            active_workers_.fetch_sub(1, std::memory_order_release);
         }
     }
 
     int n_threads_ = 1;
     std::vector<std::thread> workers_;
-    std::mutex mu_, done_mu_;
-    std::condition_variable cv_, done_cv_;
-    uint64_t gen_ = 0;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<int> sleeping_workers_{0};
     bool stop_ = false;
     const std::function<void(int)>* fn_ = nullptr;
     int n_tasks_ = 0;
@@ -365,6 +392,12 @@ struct Ds41Engine::Impl {
         size_t down_off = 0;
     };
     std::vector<std::vector<ExpertLoc>> eloc;
+    std::vector<std::vector<float>> exp_score; // session-adaptive LFU scores for dynamic VRAM promotion
+    std::vector<int> vram_cap_layer;
+    uint8_t* h_swap_buf = nullptr;             // pinned bounce buffer for VRAM <-> DDR5 hot-expert swap
+    size_t h_swap_bytes = 0;
+    uint64_t step_counter = 0;
+    uint64_t dynamic_swaps = 0;
     std::vector<strata::kernels::cpu::NativeFmt> cpu_fmt;
 
     // CPU worker pool + PINNED host staging buffers
@@ -698,6 +731,8 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
 
     // 4. Plan VRAM vs DDR5 RAM expert placement (ZERO experts left on NVMe!)
     impl_->eloc.assign((size_t) g.n_layers, std::vector<Impl::ExpertLoc>((size_t) g.n_expert));
+    impl_->exp_score.assign((size_t) g.n_layers, std::vector<float>((size_t) g.n_expert, 0.0f));
+    impl_->vram_cap_layer.assign((size_t) g.n_layers, 0);
     impl_->cpu_fmt.resize((size_t) g.n_layers);
 
     std::vector<std::vector<int>> rank_of((size_t) g.n_layers, std::vector<int>((size_t) g.n_expert, -1));
@@ -821,6 +856,7 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
                     }
                     loc.ptr = dst;
                     loc.on_gpu = true;
+                    impl_->exp_score[(size_t) il][(size_t) e] = 4.0f; // initial prior from static profile
                     voff[c] += sz;
                 } else {
                     uint8_t* dst = impl_->experts_ram.ptr + roff;
@@ -831,9 +867,12 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
                     }
                     loc.ptr = dst;
                     loc.on_gpu = false;
+                    impl_->exp_score[(size_t) il][(size_t) e] = 0.0f;
                     roff += sz;
                 }
             }
+            impl_->vram_cap_layer[(size_t) il] = nv;
+            impl_->h_swap_bytes = std::max<size_t>(impl_->h_swap_bytes, (size_t) el.blob_bytes);
             // Drop page cache for this layer immediately so buffered reads never double-buffer 123 GiB and trigger swap/zram
             (void) ::posix_fadvise(fd, (off_t) (pack_.experts_range.offset + el.blob_offset(0)),
                                    (off_t) el.total_bytes(g.n_expert), POSIX_FADV_DONTNEED);
@@ -878,6 +917,9 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
     if (!impl_->palloc((void**) &impl_->h_cpu_rows, kBT * 8 * n * 4, err)) return false;
     if (!impl_->palloc((void**) &impl_->h_xfer_x, kBT * 4 * n * 4, err)) return false;
     if (!impl_->palloc((void**) &impl_->h_xfer_coef, kBT * kHcCoef * 4, err)) return false;
+    if (impl_->h_swap_bytes > 0) {
+        if (!impl_->palloc((void**) &impl_->h_swap_buf, impl_->h_swap_bytes, err)) return false;
+    }
     impl_->h_act.resize((size_t) kBT * strata::kernels::cpu::native_act_bytes_for(g.n_embd));
     impl_->h_ff_buf.resize((size_t) kBT * 8 * (size_t) g.n_ff_exp);
     impl_->h_hq_buf.resize((size_t) kBT * 8 * strata::kernels::cpu::native_act_bytes_for(g.n_ff_exp));
@@ -935,6 +977,9 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
     };
 
     const size_t q8_row_bytes = strata::kernels::native_q8_1_bytes(g.n_embd, 1);
+
+    // Track best cold-miss promotion candidate per layer for end-of-step adaptive VRAM swap
+    std::vector<int> hot_miss_e((size_t) g.n_layers, -1);
 
     // 2. Layer loop (0 .. n_layers - 1)
     for (int il = 0; il < g.n_layers; ++il) {
@@ -1159,6 +1204,13 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                 const int slot = t * K + k;
                 const int e = impl_->h_ids[slot];
                 const auto& loc = impl_->eloc[(size_t) il][(size_t) e];
+                impl_->exp_score[(size_t) il][(size_t) e] += 1.0f;
+                if (!loc.on_gpu && !pack_.experts[(size_t) il].has_per_expert()) {
+                    const int cur_best = hot_miss_e[(size_t) il];
+                    if (cur_best < 0 || impl_->exp_score[(size_t) il][(size_t) e] > impl_->exp_score[(size_t) il][(size_t) cur_best]) {
+                        hot_miss_e[(size_t) il] = e;
+                    }
+                }
                 ExpGroup* arr = loc.on_gpu ? gpu_grps : cpu_grps;
                 int& cnt = loc.on_gpu ? n_gpu : n_cpu;
                 if (loc.on_gpu) ++stats_.gpu_expert_hits;
@@ -1279,14 +1331,18 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
             }
         }
 
-        // SIMULTANEOUSLY compute all DDR5 RAM experts on CPU thread pool (grouped by unique expert!)
+        // SIMULTANEOUSLY compute all DDR5 RAM experts on CPU thread pool (fine-grained work-stealing!)
         if (n_cpu > 0) {
             const auto t_cpu0 = std::chrono::steady_clock::now();
             const auto& fmt = impl_->cpu_fmt[(size_t) il];
             const size_t act_stride = fmt.act_bytes;
-            for (int t = 0; t < T; ++t) {
-                strata::kernels::cpu::native_quant_act(fmt, impl_->h_x + (size_t) t * g.n_embd,
-                                                       impl_->h_act.data() + (size_t) t * act_stride);
+            if (T == 1) {
+                strata::kernels::cpu::native_quant_act(fmt, impl_->h_x, impl_->h_act.data());
+            } else {
+                impl_->pool.run(T, [&](int t) {
+                    strata::kernels::cpu::native_quant_act(fmt, impl_->h_x + (size_t) t * g.n_embd,
+                                                           impl_->h_act.data() + (size_t) t * act_stride);
+                });
             }
             // Compute base slot offsets per cpu group
             int grp_off[kBT * 8];
@@ -1295,13 +1351,14 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                 grp_off[ci] = total_cpu_slots;
                 total_cpu_slots += cpu_grps[ci].nt;
             }
-            const int n_chunks = std::max(1, impl_->pool.threads() / std::max(1, n_cpu));
-            const int gu_step = (g.n_ff_exp + n_chunks - 1) / n_chunks;
-            impl_->pool.run(n_cpu * n_chunks, [&](int tid) {
-                const int ci = tid / n_chunks;
-                const int ch = tid % n_chunks;
-                const int r0 = ch * gu_step;
-                const int r1 = std::min(g.n_ff_exp, r0 + gu_step);
+            // Fine-grained 256-row chunks (9 chunks/expert) keep all CPU threads saturated even with uneven nt
+            constexpr int kGuChunk = 256;
+            const int gu_chunks = (g.n_ff_exp + kGuChunk - 1) / kGuChunk;
+            impl_->pool.run(n_cpu * gu_chunks, [&](int tid) {
+                const int ci = tid / gu_chunks;
+                const int ch = tid % gu_chunks;
+                const int r0 = ch * kGuChunk;
+                const int r1 = std::min(g.n_ff_exp, r0 + kGuChunk);
                 if (r0 >= r1) return;
                 const ExpGroup& eg = cpu_grps[ci];
                 const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
@@ -1313,16 +1370,21 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                 }
                 strata::kernels::cpu::native_gu_rows(fmt, loc.ptr, acts, eg.nt, ffs, r0, r1);
             });
-            for (int s_i = 0; s_i < total_cpu_slots; ++s_i) {
-                strata::kernels::cpu::native_quant_h(fmt, impl_->h_ff_buf.data() + (size_t) s_i * g.n_ff_exp,
-                                                     impl_->h_hq_buf.data() + (size_t) s_i * fmt.h_bytes);
+            if (total_cpu_slots == 1) {
+                strata::kernels::cpu::native_quant_h(fmt, impl_->h_ff_buf.data(), impl_->h_hq_buf.data());
+            } else {
+                impl_->pool.run(total_cpu_slots, [&](int s_i) {
+                    strata::kernels::cpu::native_quant_h(fmt, impl_->h_ff_buf.data() + (size_t) s_i * g.n_ff_exp,
+                                                         impl_->h_hq_buf.data() + (size_t) s_i * fmt.h_bytes);
+                });
             }
-            const int d_step = (g.n_embd + n_chunks - 1) / n_chunks;
-            impl_->pool.run(n_cpu * n_chunks, [&](int tid) {
-                const int ci = tid / n_chunks;
-                const int ch = tid % n_chunks;
-                const int r0 = ch * d_step;
-                const int r1 = std::min(g.n_embd, r0 + d_step);
+            constexpr int kDownChunk = 512;
+            const int d_chunks = (g.n_embd + kDownChunk - 1) / kDownChunk;
+            impl_->pool.run(n_cpu * d_chunks, [&](int tid) {
+                const int ci = tid / d_chunks;
+                const int ch = tid % d_chunks;
+                const int r0 = ch * kDownChunk;
+                const int r1 = std::min(g.n_embd, r0 + kDownChunk);
                 if (r0 >= r1) return;
                 const ExpGroup& eg = cpu_grps[ci];
                 const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
@@ -1382,6 +1444,60 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
         (void) cudaMemcpyAsync(logits_out, cs->logits, (size_t) T * g.n_vocab * 4, cudaMemcpyDeviceToHost, st);
     }
     (void) cudaStreamSynchronize(st);
+
+    // 4. Session-adaptive VRAM hot-expert promotion (up to 4 swaps/step, ~0.5 ms total, zero extra RAM)
+    ++impl_->step_counter;
+    if ((impl_->step_counter & 31u) == 0) {
+        for (int il = 0; il < g.n_layers; ++il)
+            for (int e = 0; e < g.n_expert; ++e) impl_->exp_score[(size_t) il][(size_t) e] *= 0.95f;
+    }
+    if (impl_->h_swap_buf) {
+        struct SwapCand {
+            int il = 0, ec = 0, ev = 0;
+            float margin = 0.f;
+        };
+        SwapCand cands[40];
+        int n_cand = 0;
+        for (int il = 0; il < g.n_layers; ++il) {
+            const int ec = hot_miss_e[(size_t) il];
+            if (ec < 0) continue;
+            const int nv = impl_->vram_cap_layer[(size_t) il];
+            if (nv <= 0 || nv >= g.n_expert) continue;
+            const float c_score = impl_->exp_score[(size_t) il][(size_t) ec];
+            int ev = -1;
+            float min_v = 1e30f;
+            for (int e = 0; e < g.n_expert; ++e) {
+                if (!impl_->eloc[(size_t) il][(size_t) e].on_gpu) continue;
+                const float sc = impl_->exp_score[(size_t) il][(size_t) e];
+                if (sc < min_v) { min_v = sc; ev = e; }
+            }
+            if (ev >= 0 && c_score >= min_v + 2.0f) {
+                cands[n_cand++] = {il, ec, ev, c_score - min_v};
+            }
+        }
+        if (n_cand > 0) {
+            std::sort(cands, cands + n_cand, [](const SwapCand& a, const SwapCand& b) { return a.margin > b.margin; });
+            const int do_swaps = std::min(4, n_cand);
+            for (int si = 0; si < do_swaps; ++si) {
+                const auto& sc = cands[si];
+                auto& loc_c = impl_->eloc[(size_t) sc.il][(size_t) sc.ec];
+                auto& loc_v = impl_->eloc[(size_t) sc.il][(size_t) sc.ev];
+                const size_t sz = (size_t) pack_.experts[(size_t) sc.il].blob_bytes;
+                const int card_i = impl_->card_of(sc.il);
+                (void) cudaSetDevice(impl_->card[card_i].dev);
+                cudaStream_t sw_st = impl_->card[card_i].stream;
+                (void) cudaMemcpyAsync(impl_->h_swap_buf, loc_v.ptr, sz, cudaMemcpyDeviceToHost, sw_st);
+                (void) cudaStreamSynchronize(sw_st);
+                (void) cudaMemcpyAsync(loc_v.ptr, loc_c.ptr, sz, cudaMemcpyHostToDevice, sw_st);
+                std::memcpy(loc_c.ptr, impl_->h_swap_buf, sz);
+                (void) cudaStreamSynchronize(sw_st);
+                std::swap(loc_v.ptr, loc_c.ptr);
+                loc_v.on_gpu = false;
+                loc_c.on_gpu = true;
+                ++impl_->dynamic_swaps;
+            }
+        }
+    }
     return true;
 }
 

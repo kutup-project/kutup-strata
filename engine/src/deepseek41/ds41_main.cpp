@@ -85,6 +85,64 @@ static int32_t sample_logits(const float* logits, int n_vocab, float temperature
     return idx[(size_t) (cut - 1)];
 }
 
+// Exact speculative rejection test for a deterministic (greedy) drafter token against filtered target distribution.
+// Returns true if `draft_tok` is accepted; otherwise returns false and writes the residual-sampled token to `out_tok`.
+static bool speculative_verify_sample(const float* logits, int n_vocab, float temperature, float top_p, int top_k,
+                                      int32_t draft_tok, std::mt19937& rng, int32_t& out_tok) {
+    if (temperature <= 1e-5f) {
+        out_tok = (int32_t) (std::max_element(logits, logits + n_vocab) - logits);
+        return out_tok == draft_tok;
+    }
+    std::vector<int32_t> idx((size_t) n_vocab);
+    std::iota(idx.begin(), idx.end(), 0);
+    const int k = (top_k > 0 && top_k < n_vocab) ? top_k : std::min(n_vocab, 256);
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                      [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+    const float max_l = logits[idx[0]];
+    std::vector<float> probs((size_t) k);
+    float sum = 0.f;
+    for (int i = 0; i < k; ++i) {
+        probs[(size_t) i] = std::exp((logits[idx[(size_t) i]] - max_l) / temperature);
+        sum += probs[(size_t) i];
+    }
+    for (float& p : probs) p /= sum;
+    int cut = k;
+    if (top_p > 0.f && top_p < 1.f) {
+        float cum = 0.f;
+        for (int i = 0; i < k; ++i) {
+            cum += probs[(size_t) i];
+            if (cum >= top_p) { cut = i + 1; break; }
+        }
+    }
+    float csum = 0.f;
+    int draft_pos = -1;
+    for (int i = 0; i < cut; ++i) {
+        csum += probs[(size_t) i];
+        if (idx[(size_t) i] == draft_tok) draft_pos = i;
+    }
+    const float p_draft = (draft_pos >= 0 && csum > 0.f) ? (probs[(size_t) draft_pos] / csum) : 0.f;
+    std::uniform_real_distribution<float> u01(0.f, 1.f);
+    if (u01(rng) < p_draft) {
+        out_tok = draft_tok;
+        return true;
+    }
+    // Rejected: sample from residual p'(x) proportional to p(x) for x != draft_tok
+    if (draft_pos >= 0) probs[(size_t) draft_pos] = 0.f;
+    float rsum = 0.f;
+    for (int i = 0; i < cut; ++i) rsum += probs[(size_t) i];
+    if (rsum <= 0.f) {
+        out_tok = idx[0];
+        return false;
+    }
+    float r = u01(rng) * rsum;
+    for (int i = 0; i < cut; ++i) {
+        r -= probs[(size_t) i];
+        if (r <= 0.f) { out_tok = idx[(size_t) i]; return false; }
+    }
+    out_tok = idx[(size_t) (cut - 1)];
+    return false;
+}
+
 static std::vector<int32_t> json_int_array(const std::string& line, const char* key) {
     std::vector<int32_t> out;
     const std::string needle = std::string("\"") + key + "\"";
@@ -226,7 +284,7 @@ static int run_stdio_server(Ds41Engine& engine, Ds41Dspark* dspark, int dspark_d
         }
 
         while (finish_reason[0] == 'l' && gen_count < max_tokens && pos < cfg.max_context - kDsparkBlock - 2) {
-            if (dspark && greedy) {
+            if (dspark) {
                 const int n_draft = std::min(dspark_drafts, max_tokens - gen_count);
                 Ds41DsparkDraft dr;
                 if (!dspark->draft(engine, cur_tok, pos, n_draft, dr, err)) { ok = false; break; }
@@ -236,10 +294,34 @@ static int run_stdio_server(Ds41Engine& engine, Ds41Dspark* dspark, int dspark_d
                 for (int i = 0; i < dr.n; ++i) win[i + 1] = dr.token[i];
                 const int T = dr.n + 1;
                 int32_t verify[kDsparkBlock + 1] = {};
-                if (!engine.step_batch(win, T, pos, true, verify, nullptr, err)) { ok = false; break; }
+                if (!engine.step_batch(win, T, pos, true, greedy ? verify : nullptr, greedy ? nullptr : logits.data(), err)) {
+                    ok = false;
+                    break;
+                }
 
                 int accepted = 0;
-                while (accepted < dr.n && verify[accepted] == dr.token[accepted]) ++accepted;
+                int32_t bonus = 0;
+                if (greedy) {
+                    while (accepted < dr.n && verify[accepted] == dr.token[accepted]) ++accepted;
+                    bonus = verify[accepted];
+                } else {
+                    bool all_ok = true;
+                    for (int i = 0; i < dr.n; ++i) {
+                        int32_t rej_tok = 0;
+                        if (speculative_verify_sample(logits.data() + (size_t) i * g.n_vocab, g.n_vocab,
+                                                      temperature, top_p, top_k, dr.token[i], rng, rej_tok)) {
+                            ++accepted;
+                        } else {
+                            bonus = rej_tok;
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if (all_ok) {
+                        bonus = sample_logits(logits.data() + (size_t) dr.n * g.n_vocab, g.n_vocab,
+                                              temperature, top_p, top_k, rng);
+                    }
+                }
                 const int n_commit = accepted + 1; // anchor + accepted drafts
                 engine.commit_window(pos + n_commit);
                 if (engine.captured_features()) {
@@ -247,14 +329,13 @@ static int run_stdio_server(Ds41Engine& engine, Ds41Dspark* dspark, int dspark_d
                 }
                 for (int i = 0; i < n_commit; ++i) kv_tokens.push_back(win[i]);
 
-                // Emit accepted drafts + bonus token verify[accepted]
+                // Emit accepted drafts + bonus token
                 bool stopped = false;
                 for (int i = 0; i < accepted && gen_count < max_tokens; ++i) {
                     if (is_stop(dr.token[i])) { finish_reason = "stop"; stopped = true; break; }
                     std::printf("{\"type\":\"token\",\"id\":%d}\n", dr.token[i]);
                     ++gen_count;
                 }
-                const int32_t bonus = verify[accepted];
                 if (!stopped && gen_count < max_tokens) {
                     if (is_stop(bonus)) { finish_reason = "stop"; stopped = true; }
                     else {
