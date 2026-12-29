@@ -475,8 +475,8 @@ int main(int argc, char** argv) {
     }
 
     if (use_dspark) {
-        // Leave headroom on head card for DSpark weights + scratch (64 experts = ~4.07 GiB)
-        cfg.head_extra_reserve_mib = (dspark_experts > 0 && dspark_experts <= 64) ? 5000 : 8300;
+        // Leave headroom on head card for DSpark weights + scratch (64 experts = ~4.57 GiB)
+        cfg.head_extra_reserve_mib = (dspark_experts > 0 && dspark_experts <= 64) ? 4750 : 8300;
     }
 
     Ds41Engine engine;

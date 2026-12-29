@@ -305,6 +305,7 @@ struct CardState {
     float* sh_u = nullptr;      // [kBT * n_ff_exp]
     void* sh_q = nullptr;       // q8_1 of kBT * n_ff_exp
     float* ex_rows = nullptr;   // [kBT * 8 * n_embd]
+    float* ex_cpu_rows = nullptr; // [kBT * 8 * n_embd] contiguous H2D staging for CPU experts
     float* ex_g = nullptr;      // [kBT * n_ff_exp]
     float* ex_u = nullptr;      // [kBT * n_ff_exp]
     void* ex_xq_tmp = nullptr;  // q8_1 packed for unique GPU expert's nt tokens
@@ -784,6 +785,7 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
         if (!cs.dalloc((void**) &cs.sh_u, (size_t) kBT * g.n_ff_exp * 4, err)) return false;
         if (!cs.dalloc(&cs.sh_q, strata::kernels::native_q8_1_bytes(g.n_ff_exp, kBT), err)) return false;
         if (!cs.dalloc((void**) &cs.ex_rows, kBT * 8 * n * 4, err)) return false;
+        if (!cs.dalloc((void**) &cs.ex_cpu_rows, kBT * 8 * n * 4, err)) return false;
         if (!cs.dalloc((void**) &cs.ex_g, (size_t) kBT * g.n_ff_exp * 4, err)) return false;
         if (!cs.dalloc((void**) &cs.ex_u, (size_t) kBT * g.n_ff_exp * 4, err)) return false;
         if (!cs.dalloc(&cs.ex_xq_tmp, strata::kernels::native_q8_1_bytes(g.n_embd, kBT), err)) return false;
@@ -950,7 +952,7 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
                     }
                     loc.ptr = dst;
                     loc.on_gpu = true;
-                    impl_->exp_score[(size_t) il][(size_t) e] = 4.0f; // initial prior from static profile
+                    impl_->exp_score[(size_t) il][(size_t) e] = 2.0f; // initial prior from static profile
                     voff[c] += sz;
                 } else {
                     uint8_t* dst = impl_->experts_ram.ptr + roff;
@@ -1491,6 +1493,8 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
         }
 
         // SIMULTANEOUSLY compute all DDR5 RAM experts on CPU thread pool (fine-grained work-stealing!)
+        int grp_off[kBT * 8] = {};
+        int total_cpu_slots = 0;
         if (n_cpu > 0) {
             const auto t_cpu0 = std::chrono::steady_clock::now();
             const auto& fmt = impl_->cpu_fmt[(size_t) il];
@@ -1506,13 +1510,11 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
             // Sort cpu_grps by descending nt (Longest Processing Time first -> optimal thread load balance)
             std::sort(cpu_grps, cpu_grps + n_cpu, [](const ExpGroup& a, const ExpGroup& b) { return a.nt > b.nt; });
             // Compute base slot offsets per cpu group
-            int grp_off[kBT * 8];
-            int total_cpu_slots = 0;
             for (int ci = 0; ci < n_cpu; ++ci) {
                 grp_off[ci] = total_cpu_slots;
                 total_cpu_slots += cpu_grps[ci].nt;
             }
-            if (n_cpu >= 8) {
+            if (n_cpu >= 6) {
                 // Fused GU + quant_h + Down per expert: eliminates 2 barriers/layer & keeps h_ff L1/L2-hot!
                 impl_->pool.run(n_cpu, [&](int ci) {
                     const ExpGroup& eg = cpu_grps[ci];
@@ -1536,14 +1538,17 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                     strata::kernels::cpu::native_down_rows(fmt, loc.ptr, hqs, eg.nt, outs, 0, g.n_embd);
                 });
             } else {
-                // Fine-grained 256-row chunks (9 chunks/expert) + LPT order keep all 12 CPU threads saturated when n_cpu < 8
-                constexpr int kGuChunk = 256;
-                const int gu_chunks = (g.n_ff_exp + kGuChunk - 1) / kGuChunk;
+                // Balanced row chunking for n_cpu < 6: divide rows cleanly across all pool threads
+                // so 1/2/4-expert layers finish in 1 balanced wave instead of 2 straggler waves.
+                const int nth = std::max(1, impl_->pool.threads());
+                const int chunks = (nth % n_cpu == 0) ? (nth / n_cpu) : std::max(2, (2 * nth + n_cpu - 1) / n_cpu);
+                const int gu_chunk = ((g.n_ff_exp + chunks - 1) / chunks + 31) & ~31;
+                const int gu_chunks = (g.n_ff_exp + gu_chunk - 1) / gu_chunk;
                 impl_->pool.run(n_cpu * gu_chunks, [&](int tid) {
                     const int ci = tid / gu_chunks;
                     const int ch = tid % gu_chunks;
-                    const int r0 = ch * kGuChunk;
-                    const int r1 = std::min(g.n_ff_exp, r0 + kGuChunk);
+                    const int r0 = ch * gu_chunk;
+                    const int r1 = std::min(g.n_ff_exp, r0 + gu_chunk);
                     if (r0 >= r1) return;
                     const ExpGroup& eg = cpu_grps[ci];
                     const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
@@ -1563,13 +1568,13 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                                                              impl_->h_hq_buf.data() + (size_t) s_i * fmt.h_bytes);
                     });
                 }
-                constexpr int kDownChunk = 512;
-                const int d_chunks = (g.n_embd + kDownChunk - 1) / kDownChunk;
+                const int d_chunk = ((g.n_embd + chunks - 1) / chunks + 31) & ~31;
+                const int d_chunks = (g.n_embd + d_chunk - 1) / d_chunk;
                 impl_->pool.run(n_cpu * d_chunks, [&](int tid) {
                     const int ci = tid / d_chunks;
                     const int ch = tid % d_chunks;
-                    const int r0 = ch * kDownChunk;
-                    const int r1 = std::min(g.n_embd, r0 + kDownChunk);
+                    const int r0 = ch * d_chunk;
+                    const int r1 = std::min(g.n_embd, r0 + d_chunk);
                     if (r0 >= r1) return;
                     const ExpGroup& eg = cpu_grps[ci];
                     const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
@@ -1582,13 +1587,19 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                     strata::kernels::cpu::native_down_rows(fmt, loc.ptr, hqs, eg.nt, outs, r0, r1);
                 });
             }
-            for (int ci = 0; ci < n_cpu; ++ci) {
-                const ExpGroup& eg = cpu_grps[ci];
-                for (int u = 0; u < eg.nt; ++u) {
-                    (void) cudaMemcpyAsync(cs->ex_rows + (size_t) eg.slots[u] * g.n_embd,
-                                           impl_->h_cpu_rows + (size_t) (grp_off[ci] + u) * g.n_embd,
-                                           (size_t) g.n_embd * 4, cudaMemcpyHostToDevice, st);
+            if (T == 1) {
+                for (int ci = 0; ci < n_cpu; ++ci) {
+                    const ExpGroup& eg = cpu_grps[ci];
+                    for (int u = 0; u < eg.nt; ++u) {
+                        (void) cudaMemcpyAsync(cs->ex_rows + (size_t) eg.slots[u] * g.n_embd,
+                                               impl_->h_cpu_rows + (size_t) (grp_off[ci] + u) * g.n_embd,
+                                               (size_t) g.n_embd * 4, cudaMemcpyHostToDevice, st);
+                    }
                 }
+            } else {
+                // Coalesced single PCIe H2D DMA for all CPU expert rows (weighted_sum_window reads directly via wrp!)
+                (void) cudaMemcpyAsync(cs->ex_cpu_rows, impl_->h_cpu_rows,
+                                       (size_t) total_cpu_slots * g.n_embd * 4, cudaMemcpyHostToDevice, st);
             }
             stats_.cpu_exp_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_cpu0).count();
         }
@@ -1600,6 +1611,12 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
         } else {
             WindowRowPtrs wrp{};
             for (int s_i = 0; s_i < T * K; ++s_i) wrp.p[s_i] = cs->ex_rows + (size_t) s_i * g.n_embd;
+            for (int ci = 0; ci < n_cpu; ++ci) {
+                const ExpGroup& eg = cpu_grps[ci];
+                for (int u = 0; u < eg.nt; ++u) {
+                    wrp.p[eg.slots[u]] = cs->ex_cpu_rows + (size_t) (grp_off[ci] + u) * g.n_embd;
+                }
+            }
             weighted_sum_window(wrp, cs->rw, T, K, g.n_embd, cs->ffn_sum, st, cs->sh_out);
         }
         hc_post(cs->ffn_sum, cs->x2, cs->coef_f[il & 1], kHcCoef, T, g.n_embd, cs->x, st);
@@ -1657,13 +1674,13 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                 const float sc = impl_->exp_score[(size_t) il][(size_t) e];
                 if (sc < min_v) { min_v = sc; ev = e; }
             }
-            if (ev >= 0 && c_score >= min_v + 1.5f) {
+            if (ev >= 0 && c_score >= min_v + 1.0f) {
                 cands[n_cand++] = {il, ec, ev, c_score - min_v};
             }
         }
         if (n_cand > 0) {
             std::sort(cands, cands + n_cand, [](const SwapCand& a, const SwapCand& b) { return a.margin > b.margin; });
-            const int do_swaps = std::min(4, n_cand);
+            const int do_swaps = std::min(8, n_cand);
             for (int si = 0; si < do_swaps; ++si) {
                 const auto& sc = cands[si];
                 auto& loc_c = impl_->eloc[(size_t) sc.il][(size_t) sc.ec];
