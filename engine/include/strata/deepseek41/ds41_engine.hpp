@@ -94,6 +94,7 @@ public:
     int captured_feature_floats() const;
 
     Ds41HeadRef head_ref() const;
+    int dspark_device() const;
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }

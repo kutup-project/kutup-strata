@@ -341,15 +341,36 @@ bool Ds41Dspark::load(const Ds41Engine& engine, const std::string& ranking_prof,
     if (!href.ptr) { err = "dspark: main engine has no output.weight"; return false; }
 
     Impl& d = *impl_;
-    d.device = href.device;
+    d.device = engine.dspark_device();
     d.n_vocab = engine.geo().n_vocab;
     d.target_layers = gg.target_layers;
     d.mask_id = gg.mask_token_id;
-    d.head = {href.ptr, href.type};
     d.ring_pos.assign(kWindowSlots, -1);
 
     (void) cudaSetDevice(d.device);
     if (cudaStreamCreate(&d.st) != cudaSuccess) { err = "dspark: cudaStreamCreate failed"; return false; }
+
+    if (d.device == href.device) {
+        d.head = {href.ptr, href.type};
+    } else {
+        void* head_copy = nullptr;
+        if (!d.dalloc(&head_copy, (size_t) href.bytes, err)) return false;
+        if (cudaMemcpyPeer(head_copy, d.device, href.ptr, href.device, (size_t) href.bytes) != cudaSuccess) {
+            std::vector<uint8_t> bounce((size_t) href.bytes);
+            (void) cudaSetDevice(href.device);
+            if (cudaMemcpy(bounce.data(), href.ptr, (size_t) href.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = "dspark: failed copying output.weight to host";
+                return false;
+            }
+            (void) cudaSetDevice(d.device);
+            if (cudaMemcpy(head_copy, bounce.data(), (size_t) href.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dspark: failed copying output.weight to dspark device";
+                return false;
+            }
+        }
+        (void) cudaSetDevice(d.device);
+        d.head = {head_copy, href.type};
+    }
 
     // Determine kept experts per stage (default all 128, or top-K via ranking_prof)
     std::vector<std::vector<int>> keep(kStages);

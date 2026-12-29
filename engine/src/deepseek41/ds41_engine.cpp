@@ -530,6 +530,10 @@ Ds41HeadRef Ds41Engine::head_ref() const {
     return {h->ptr, h->type, h->bytes, impl_->card[h->card].dev};
 }
 
+int Ds41Engine::dspark_device() const {
+    return impl_->card[0].dev;
+}
+
 bool Ds41Engine::embedding_row(int32_t token, float* out, std::string& err) const {
     if (token < 0 || token >= pack_.geo.n_vocab) {
         err = "ds41: embedding_row token out of range";
@@ -843,7 +847,9 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
         (void) cudaSetDevice(impl_->card[c].dev);
         size_t free_b = 0, total_b = 0;
         (void) cudaMemGetInfo(&free_b, &total_b);
-        const size_t reserve = (cfg.vram_reserve_mib + (c == nc_ - 1 ? cfg.head_extra_reserve_mib : 0)) * (1024ull * 1024ull);
+        // Place DSpark reserve on card 0 (GPU 0) so GPU 1 (which already holds lm_head +
+        // logits + Level1/Level2 sparse indexer) gets balanced hot-expert capacity!
+        const size_t reserve = (cfg.vram_reserve_mib + (c == 0 ? cfg.head_extra_reserve_mib : 0)) * (1024ull * 1024ull);
         const size_t budget = free_b > reserve ? (free_b - reserve) : 0;
         uint64_t one_slot_all_layers = 0;
         for (int il = 0; il < g.n_layers; ++il)
