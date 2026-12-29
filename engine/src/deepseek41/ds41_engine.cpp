@@ -608,7 +608,10 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
     }
 
     nc_ = (cfg.gpus.size() >= 2 && dev_count >= 2) ? 2 : 1;
-    cut_ = (nc_ == 2) ? 20 : 0;
+    // Balance hot-expert capacity per layer across GPU 0 and GPU 1: GPU 1 also holds
+    // lm_head + logits (+ DSpark when head_extra_reserve_mib > 0), so shifting cut to
+    // 23 (with DSpark) or 21 (without) equalizes experts/layer and maximizes GPU hit rate.
+    cut_ = (nc_ == 2) ? (cfg.head_extra_reserve_mib >= 2048 ? 23 : 21) : 0;
     impl_->nc = nc_;
     impl_->cut = cut_;
     for (int c = 0; c < nc_; ++c) {
@@ -1401,6 +1404,11 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
             }
         }
 
+        // Flush HIP command queue so GPU hot experts run truly concurrently with CpuPool!
+        if (n_gpu > 0 && n_cpu > 0) {
+            (void) cudaStreamQuery(st);
+        }
+
         // SIMULTANEOUSLY compute all DDR5 RAM experts on CPU thread pool (fine-grained work-stealing!)
         if (n_cpu > 0) {
             const auto t_cpu0 = std::chrono::steady_clock::now();
@@ -1423,51 +1431,76 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
                 grp_off[ci] = total_cpu_slots;
                 total_cpu_slots += cpu_grps[ci].nt;
             }
-            // Fine-grained 256-row chunks (9 chunks/expert) + LPT order keep all 12 CPU threads saturated with zero tail stall
-            constexpr int kGuChunk = 256;
-            const int gu_chunks = (g.n_ff_exp + kGuChunk - 1) / kGuChunk;
-            impl_->pool.run(n_cpu * gu_chunks, [&](int tid) {
-                const int ci = tid / gu_chunks;
-                const int ch = tid % gu_chunks;
-                const int r0 = ch * kGuChunk;
-                const int r1 = std::min(g.n_ff_exp, r0 + kGuChunk);
-                if (r0 >= r1) return;
-                const ExpGroup& eg = cpu_grps[ci];
-                const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
-                const void* acts[kBT];
-                float* ffs[kBT];
-                for (int u = 0; u < eg.nt; ++u) {
-                    acts[u] = impl_->h_act.data() + (size_t) eg.toks[u] * act_stride;
-                    ffs[u] = impl_->h_ff_buf.data() + (size_t) (grp_off[ci] + u) * g.n_ff_exp;
-                }
-                strata::kernels::cpu::native_gu_rows(fmt, loc.ptr, acts, eg.nt, ffs, r0, r1);
-            });
-            if (total_cpu_slots == 1) {
-                strata::kernels::cpu::native_quant_h(fmt, impl_->h_ff_buf.data(), impl_->h_hq_buf.data());
+            if (n_cpu >= 8) {
+                // Fused GU + quant_h + Down per expert: eliminates 2 barriers/layer & keeps h_ff L1/L2-hot!
+                impl_->pool.run(n_cpu, [&](int ci) {
+                    const ExpGroup& eg = cpu_grps[ci];
+                    const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
+                    const void* acts[kBT];
+                    float* ffs[kBT];
+                    const void* hqs[kBT];
+                    float* outs[kBT];
+                    for (int u = 0; u < eg.nt; ++u) {
+                        const int s_idx = grp_off[ci] + u;
+                        acts[u] = impl_->h_act.data() + (size_t) eg.toks[u] * act_stride;
+                        ffs[u] = impl_->h_ff_buf.data() + (size_t) s_idx * g.n_ff_exp;
+                        hqs[u] = impl_->h_hq_buf.data() + (size_t) s_idx * fmt.h_bytes;
+                        outs[u] = impl_->h_cpu_rows + (size_t) s_idx * g.n_embd;
+                    }
+                    strata::kernels::cpu::native_gu_rows(fmt, loc.ptr, acts, eg.nt, ffs, 0, g.n_ff_exp);
+                    for (int u = 0; u < eg.nt; ++u) {
+                        strata::kernels::cpu::native_quant_h(
+                            fmt, ffs[u], impl_->h_hq_buf.data() + (size_t) (grp_off[ci] + u) * fmt.h_bytes);
+                    }
+                    strata::kernels::cpu::native_down_rows(fmt, loc.ptr, hqs, eg.nt, outs, 0, g.n_embd);
+                });
             } else {
-                impl_->pool.run(total_cpu_slots, [&](int s_i) {
-                    strata::kernels::cpu::native_quant_h(fmt, impl_->h_ff_buf.data() + (size_t) s_i * g.n_ff_exp,
-                                                         impl_->h_hq_buf.data() + (size_t) s_i * fmt.h_bytes);
+                // Fine-grained 256-row chunks (9 chunks/expert) + LPT order keep all 12 CPU threads saturated when n_cpu < 8
+                constexpr int kGuChunk = 256;
+                const int gu_chunks = (g.n_ff_exp + kGuChunk - 1) / kGuChunk;
+                impl_->pool.run(n_cpu * gu_chunks, [&](int tid) {
+                    const int ci = tid / gu_chunks;
+                    const int ch = tid % gu_chunks;
+                    const int r0 = ch * kGuChunk;
+                    const int r1 = std::min(g.n_ff_exp, r0 + kGuChunk);
+                    if (r0 >= r1) return;
+                    const ExpGroup& eg = cpu_grps[ci];
+                    const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
+                    const void* acts[kBT];
+                    float* ffs[kBT];
+                    for (int u = 0; u < eg.nt; ++u) {
+                        acts[u] = impl_->h_act.data() + (size_t) eg.toks[u] * act_stride;
+                        ffs[u] = impl_->h_ff_buf.data() + (size_t) (grp_off[ci] + u) * g.n_ff_exp;
+                    }
+                    strata::kernels::cpu::native_gu_rows(fmt, loc.ptr, acts, eg.nt, ffs, r0, r1);
+                });
+                if (total_cpu_slots == 1) {
+                    strata::kernels::cpu::native_quant_h(fmt, impl_->h_ff_buf.data(), impl_->h_hq_buf.data());
+                } else {
+                    impl_->pool.run(total_cpu_slots, [&](int s_i) {
+                        strata::kernels::cpu::native_quant_h(fmt, impl_->h_ff_buf.data() + (size_t) s_i * g.n_ff_exp,
+                                                             impl_->h_hq_buf.data() + (size_t) s_i * fmt.h_bytes);
+                    });
+                }
+                constexpr int kDownChunk = 512;
+                const int d_chunks = (g.n_embd + kDownChunk - 1) / kDownChunk;
+                impl_->pool.run(n_cpu * d_chunks, [&](int tid) {
+                    const int ci = tid / d_chunks;
+                    const int ch = tid % d_chunks;
+                    const int r0 = ch * kDownChunk;
+                    const int r1 = std::min(g.n_embd, r0 + kDownChunk);
+                    if (r0 >= r1) return;
+                    const ExpGroup& eg = cpu_grps[ci];
+                    const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
+                    const void* hqs[kBT];
+                    float* outs[kBT];
+                    for (int u = 0; u < eg.nt; ++u) {
+                        hqs[u] = impl_->h_hq_buf.data() + (size_t) (grp_off[ci] + u) * fmt.h_bytes;
+                        outs[u] = impl_->h_cpu_rows + (size_t) (grp_off[ci] + u) * g.n_embd;
+                    }
+                    strata::kernels::cpu::native_down_rows(fmt, loc.ptr, hqs, eg.nt, outs, r0, r1);
                 });
             }
-            constexpr int kDownChunk = 512;
-            const int d_chunks = (g.n_embd + kDownChunk - 1) / kDownChunk;
-            impl_->pool.run(n_cpu * d_chunks, [&](int tid) {
-                const int ci = tid / d_chunks;
-                const int ch = tid % d_chunks;
-                const int r0 = ch * kDownChunk;
-                const int r1 = std::min(g.n_embd, r0 + kDownChunk);
-                if (r0 >= r1) return;
-                const ExpGroup& eg = cpu_grps[ci];
-                const auto& loc = impl_->eloc[(size_t) il][(size_t) eg.expert];
-                const void* hqs[kBT];
-                float* outs[kBT];
-                for (int u = 0; u < eg.nt; ++u) {
-                    hqs[u] = impl_->h_hq_buf.data() + (size_t) (grp_off[ci] + u) * fmt.h_bytes;
-                    outs[u] = impl_->h_cpu_rows + (size_t) (grp_off[ci] + u) * g.n_embd;
-                }
-                strata::kernels::cpu::native_down_rows(fmt, loc.ptr, hqs, eg.nt, outs, r0, r1);
-            });
             for (int ci = 0; ci < n_cpu; ++ci) {
                 const ExpGroup& eg = cpu_grps[ci];
                 for (int u = 0; u < eg.nt; ++u) {
@@ -1962,6 +1995,11 @@ bool Ds41Engine::prefill_chunk(const int32_t* tokens, int T, int64_t pos0, bool 
                         bk.ng, bk.ne, cs->pf_xq, cs->pf_ex_grp_scr, cs->pf_ex_rows, st, bk.ng);
                 }
             }
+        }
+
+        // Flush HIP command queue so GPU hot experts run concurrently with CpuPool!
+        if (n_gpu > 0 && n_cpu > 0) {
+            (void) cudaStreamQuery(st);
         }
 
         // SIMULTANEOUSLY compute all DDR5 RAM experts across the 64-token chunk (each expert read ONCE!)
