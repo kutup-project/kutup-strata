@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <vector>
@@ -281,6 +282,10 @@ struct Ds41Dspark::Impl {
 
     std::vector<int64_t> ring_pos;
 
+    cudaGraphExec_t graph_exec[kT + 1] = {};
+    uint8_t graph_warm[kT + 1] = {};
+    bool graph_disabled = false;
+
     bool dalloc(void** p, size_t n, std::string& err) {
         void* v = nullptr;
         if (cudaMalloc(&v, n) != cudaSuccess) {
@@ -306,6 +311,12 @@ struct Ds41Dspark::Impl {
     ~Impl() {
         (void) cudaSetDevice(device);
         if (st) (void) cudaStreamSynchronize(st);
+        for (int i = 0; i <= kT; ++i) {
+            if (graph_exec[i]) {
+                (void) cudaGraphExecDestroy(graph_exec[i]);
+                graph_exec[i] = nullptr;
+            }
+        }
         for (void* p : dev_allocs) (void) cudaFree(p);
         for (void* p : host_allocs) (void) cudaFreeHost(p);
         if (st) (void) cudaStreamDestroy(st);
@@ -348,7 +359,7 @@ bool Ds41Dspark::load(const Ds41Engine& engine, const std::string& ranking_prof,
     d.ring_pos.assign(kWindowSlots, -1);
 
     (void) cudaSetDevice(d.device);
-    if (cudaStreamCreate(&d.st) != cudaSuccess) { err = "dspark: cudaStreamCreate failed"; return false; }
+    if (cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking) != cudaSuccess) { err = "dspark: cudaStreamCreate failed"; return false; }
 
     if (d.device == href.device) {
         d.head = {href.ptr, href.type};
@@ -604,6 +615,10 @@ bool Ds41Dspark::load(const Ds41Engine& engine, const std::string& ranking_prof,
          d.palloc((void**) &d.h_conf, (size_t) kT * 4, err);
     if (!ok) return false;
 
+    if (const char* ng = std::getenv("STRATA_DS41_NO_GRAPH"); ng && ng[0] != '\0' && ng[0] != '0') {
+        d.graph_disabled = true;
+    }
+
     std::fprintf(stderr, "[dspark] Loaded on GPU %d: %.2f GiB (%d/128 experts/stage, %zu target layers, mask_id=%d)\n",
                  d.device, d.vram_bytes / 1073741824.0, k_want, d.target_layers.size(), d.mask_id);
     return true;
@@ -659,87 +674,135 @@ bool Ds41Dspark::draft(const Ds41Engine& engine, int32_t anchor, int64_t pos, in
 
     (void) cudaMemcpyAsync(d.d_emb_in, d.h_emb, (size_t) kN * 4, cudaMemcpyHostToDevice, d.st);
     (void) cudaMemcpyAsync(d.d_meta_in, d.h_meta, (size_t) kMetaUpload * 4, cudaMemcpyHostToDevice, d.st);
-    dspark_block_inputs(d.d_meta_in, kMetaUpload, d.d_emb_in, d.x_mask, kN, kT, d.dmeta, d.x, d.cur, d.st);
 
-    HcArgs hca;
-    hca.n_embd = kN;
-    hca.rms_eps = kEps;
-    hca.hc_eps = 1e-6f;
-    hca.sinkhorn_iters = 20;
+    auto run_body = [&]() {
+        dspark_block_inputs(d.d_meta_in, kMetaUpload, d.d_emb_in, d.x_mask, kN, kT, d.dmeta, d.x, d.cur, d.st);
 
-    RouterArgs ra;
-    ra.n_embd = kN;
-    ra.k = kUsed;
-    ra.weight_scale = 1.5f;
-    ra.gate = RouterGate::SqrtSoftplus;
+        HcArgs hca;
+        hca.n_embd = kN;
+        hca.rms_eps = kEps;
+        hca.hc_eps = 1e-6f;
+        hca.sinkhorn_iters = 20;
 
-    for (int l = 0; l < kStages; ++l) {
-        const Stage& s = d.stage[l];
-        hc_mixes(d.x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, kT, hca, d.hc_ws, d.coef_a, d.st);
-        if (l == 0) rms_norm_rows(d.cur, s.attn_norm, kT, kN, kEps, d.normed, d.st);
-        else hc_pre_rms_norm(d.x, d.coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, kT, kN, kEps, nullptr, d.normed, d.st);
+        RouterArgs ra;
+        ra.n_embd = kN;
+        ra.k = kUsed;
+        ra.weight_scale = 1.5f;
+        ra.gate = RouterGate::SqrtSoftplus;
 
-        strata::kernels::native_quantize_q8_1(d.normed, d.xq, kN, kT, d.st);
-        strata::kernels::native_mmvq(s.wkv.type, s.wkv.p, d.xq, d.kvraw, kN, kLatent, kT, d.st);
-        dspark_kv_rope(d.kvraw, s.kv_norm, d.dpos, kT, kEps, d.freq, d.blockkv, nullptr, 0, d.st);
-        QPathWeights qw{s.wq_a.p, s.wq_a.type, s.q_norm, s.wq_b.p, s.wq_b.type, kEps};
-        q_path(d.xq, qw, kT, d.dpos, d.rope, d.xq2, d.qr, d.q, d.st);
+        for (int l = 0; l < kStages; ++l) {
+            const Stage& s = d.stage[l];
+            hc_mixes(d.x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, kT, hca, d.hc_ws, d.coef_a, d.st);
+            if (l == 0) rms_norm_rows(d.cur, s.attn_norm, kT, kN, kEps, d.normed, d.st);
+            else hc_pre_rms_norm(d.x, d.coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, kT, kN, kEps, nullptr, d.normed, d.st);
 
-        MqaArgs a;
-        a.n_tokens = kT;
-        a.q = d.q;
-        a.win = s.ring;
-        a.win_type = LatentType::F16;
-        a.win_cap = kWindowSlots;
-        a.win_start = d.dstart;
-        a.win_n = d.dn;
-        a.comp = d.blockkv;
-        a.comp_type = LatentType::F32;
-        a.sel = d.dsel;
-        a.n_sel = kT;
-        a.comp_limit = d.dlim;
-        a.sinks = s.sinks;
-        a.pos = d.dpos;
-        a.rope = d.rope;
-        a.out = d.attn;
-        sparse_mqa(a, d.mws, d.st);
+            strata::kernels::native_quantize_q8_1(d.normed, d.xq, kN, kT, d.st);
+            strata::kernels::native_mmvq(s.wkv.type, s.wkv.p, d.xq, d.kvraw, kN, kLatent, kT, d.st);
+            dspark_kv_rope(d.kvraw, s.kv_norm, d.dpos, kT, kEps, d.freq, d.blockkv, nullptr, 0, d.st);
+            QPathWeights qw{s.wq_a.p, s.wq_a.type, s.q_norm, s.wq_b.p, s.wq_b.type, kEps};
+            q_path(d.xq, qw, kT, d.dpos, d.rope, d.xq2, d.qr, d.q, d.st);
 
-        AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
-        attn_out(d.attn, ow, kT, d.xq, d.oa, d.attn_o, d.st);
-        hc_post(d.attn_o, d.x, d.coef_a, kHcCoef, kT, kN, d.x2, d.st);
+            MqaArgs a;
+            a.n_tokens = kT;
+            a.q = d.q;
+            a.win = s.ring;
+            a.win_type = LatentType::F16;
+            a.win_cap = kWindowSlots;
+            a.win_start = d.dstart;
+            a.win_n = d.dn;
+            a.comp = d.blockkv;
+            a.comp_type = LatentType::F32;
+            a.sel = d.dsel;
+            a.n_sel = kT;
+            a.comp_limit = d.dlim;
+            a.sinks = s.sinks;
+            a.pos = d.dpos;
+            a.rope = d.rope;
+            a.out = d.attn;
+            sparse_mqa(a, d.mws, d.st);
 
-        hc_mixes(d.x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, d.hc_ws, d.coef_f[l & 1], d.st);
-        hc_pre_rms_norm(d.x2, d.coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, nullptr, d.normed, d.st);
-        ra.n_expert = s.n_exp;
-        router(d.normed, s.router, s.router_bias, kT, ra, d.rlogits, d.ids, d.rw, d.st);
-        strata::kernels::native_quantize_q8_1(d.normed, d.sh_q1, kN, kT, d.st);
+            AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
+            attn_out(d.attn, ow, kT, d.xq, d.oa, d.attn_o, d.st);
+            hc_post(d.attn_o, d.x, d.coef_a, kHcCoef, kT, kN, d.x2, d.st);
 
-        const int32_t* live = (l == kStages - 1) ? d.dlive : nullptr;
-        dspark_moe_group(d.ids, kT, kUsed, live, 0, d.moe_gws, d.st);
-        dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, d.sh_q1, d.moe_gws, kT * kUsed, 10.f, d.moe_hq, d.st);
-        dspark_moe_down_grouped(s.down_exps.p, kFF, kN, d.moe_hq, d.moe_gws, kT * kUsed, live != nullptr, d.moe_d, d.st);
+            hc_mixes(d.x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, d.hc_ws, d.coef_f[l & 1], d.st);
+            hc_pre_rms_norm(d.x2, d.coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, nullptr, d.normed, d.st);
+            ra.n_expert = s.n_exp;
+            router(d.normed, s.router, s.router_bias, kT, ra, d.rlogits, d.ids, d.rw, d.st);
+            strata::kernels::native_quantize_q8_1(d.normed, d.sh_q1, kN, kT, d.st);
 
-        strata::kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, d.sh_q1, d.sh_g, kN, kFF, kT, d.st);
-        strata::kernels::native_mmvq(s.sh_up.type, s.sh_up.p, d.sh_q1, d.sh_u, kN, kFF, kT, d.st);
-        swiglu_clamped_q8_1(d.sh_g, d.sh_u, 10.f, d.sh_q2, kT * kFF, d.st);
-        strata::kernels::native_mmvq(s.sh_down.type, s.sh_down.p, d.sh_q2, d.sh_out, kFF, kN, kT, d.st);
+            const int32_t* live = (l == kStages - 1) ? d.dlive : nullptr;
+            dspark_moe_group(d.ids, kT, kUsed, live, 0, d.moe_gws, d.st);
+            dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, d.sh_q1, d.moe_gws, kT * kUsed, 10.f, d.moe_hq, d.st);
+            dspark_moe_down_grouped(s.down_exps.p, kFF, kN, d.moe_hq, d.moe_gws, kT * kUsed, live != nullptr, d.moe_d, d.st);
 
-        dspark_moe_combine(d.moe_d, d.rw, d.sh_out, kT, kUsed, kN, d.ffn_sum, d.st);
-        hc_post(d.ffn_sum, d.x2, d.coef_f[l & 1], kHcCoef, kT, kN, d.x, d.st);
-    }
+            strata::kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, d.sh_q1, d.sh_g, kN, kFF, kT, d.st);
+            strata::kernels::native_mmvq(s.sh_up.type, s.sh_up.p, d.sh_q1, d.sh_u, kN, kFF, kT, d.st);
+            swiglu_clamped_q8_1(d.sh_g, d.sh_u, 10.f, d.sh_q2, kT * kFF, d.st);
+            strata::kernels::native_mmvq(s.sh_down.type, s.sh_down.p, d.sh_q2, d.sh_out, kFF, kN, kT, d.st);
 
-    // Head + 5-step greedy Markov chain
-    hc_pre(d.x, d.coef_f[(kStages - 1) & 1], kHcCoef, kT, kN, d.hcout, d.st);
-    rms_norm_rows(d.hcout, d.out_norm, kT, kN, kEps, d.normed, d.st);
-    dspark_conf_h(d.conf_w, d.hcout, kT, n_out, kN, 1, kT, d.conf_hp, d.st);
-    strata::kernels::native_quantize_q8_1(d.normed, d.xq, kN, n_out, d.st);
-    strata::kernels::native_mmvq(d.head.type, d.head.p, d.xq, d.logits, kN, d.n_vocab, n_out, d.st);
+            dspark_moe_combine(d.moe_d, d.rw, d.sh_out, kT, kUsed, kN, d.ffn_sum, d.st);
+            hc_post(d.ffn_sum, d.x2, d.coef_f[l & 1], kHcCoef, kT, kN, d.x, d.st);
+        }
 
-    const size_t V = (size_t) d.n_vocab;
-    for (int i = 0; i < n_out; ++i) {
-        dspark_markov_step_greedy(d.w1, d.w2, d.logits + (size_t) i * V, d.conf_w + kN,
-                                  d.conf_hp + (size_t) i * kMarkovR, d.dtok + i, d.n_vocab,
-                                  d.dtok + i + 1, d.dconf + i, d.markov_ws, d.st);
+        // Head + n_out-step greedy Markov chain
+        hc_pre(d.x, d.coef_f[(kStages - 1) & 1], kHcCoef, kT, kN, d.hcout, d.st);
+        rms_norm_rows(d.hcout, d.out_norm, kT, kN, kEps, d.normed, d.st);
+        dspark_conf_h(d.conf_w, d.hcout, kT, n_out, kN, 1, kT, d.conf_hp, d.st);
+        strata::kernels::native_quantize_q8_1(d.normed, d.xq, kN, n_out, d.st);
+        strata::kernels::native_mmvq(d.head.type, d.head.p, d.xq, d.logits, kN, d.n_vocab, n_out, d.st);
+
+        const size_t V = (size_t) d.n_vocab;
+        for (int i = 0; i < n_out; ++i) {
+            dspark_markov_step_greedy(d.w1, d.w2, d.logits + (size_t) i * V, d.conf_w + kN,
+                                      d.conf_hp + (size_t) i * kMarkovR, d.dtok + i, d.n_vocab,
+                                      d.dtok + i + 1, d.dconf + i, d.markov_ws, d.st);
+        }
+    };
+
+    if (!d.graph_disabled) {
+        if (!d.graph_warm[n_out]) {
+            d.graph_warm[n_out] = 1;
+            run_body();
+        } else {
+            cudaGraphExec_t& g = d.graph_exec[n_out];
+            if (!g) {
+                cudaError_t ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
+                bool threw = false;
+                if (ce == cudaSuccess) {
+                    try {
+                        run_body();
+                    } catch (const std::exception& ex) {
+                        threw = true;
+                        std::fprintf(stderr, "[dspark] HIP graph capture threw (n_out=%d): %s; falling back to eager\n",
+                                     n_out, ex.what());
+                    }
+                    cudaGraph_t graph = nullptr;
+                    ce = cudaStreamEndCapture(d.st, &graph);
+                    if (!threw && ce == cudaSuccess && graph) {
+                        ce = cudaGraphInstantiate(&g, graph, nullptr, nullptr, 0);
+                        (void) cudaGraphDestroy(graph);
+                    } else if (graph) {
+                        (void) cudaGraphDestroy(graph);
+                    }
+                }
+                if (threw || ce != cudaSuccess || !g) {
+                    if (!threw) {
+                        std::fprintf(stderr, "[dspark] HIP graph capture failed (n_out=%d, err=%s); falling back to eager\n",
+                                     n_out, cudaGetErrorString(ce));
+                    }
+                    d.graph_disabled = true;
+                    (void) cudaGetLastError();
+                    run_body();
+                } else {
+                    (void) cudaGraphLaunch(g, d.st);
+                }
+            } else {
+                (void) cudaGraphLaunch(g, d.st);
+            }
+        }
+    } else {
+        run_body();
     }
     (void) cudaMemcpyAsync(d.h_out, d.dtok + 1, (size_t) n_out * 4, cudaMemcpyDeviceToHost, d.st);
     (void) cudaMemcpyAsync(d.h_conf, d.dconf, (size_t) n_out * 4, cudaMemcpyDeviceToHost, d.st);

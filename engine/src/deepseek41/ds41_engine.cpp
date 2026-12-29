@@ -431,6 +431,14 @@ struct Ds41Engine::Impl {
     std::vector<int> feat_layers;
     std::vector<float> h_feat_cap;  // [kBT][feat_layers.size() * n_embd]
 
+    // Per-(layer, T) HIP Graph caches for static Attention+mHC+Router (A) and SharedExpert (B)
+    static constexpr int kMaxGraphLayers = 48;
+    cudaGraphExec_t layer_graph_a[kMaxGraphLayers][kBT + 1] = {};
+    cudaGraphExec_t layer_graph_b[kMaxGraphLayers][kBT + 1] = {};
+    uint8_t layer_warm_a[kMaxGraphLayers][kBT + 1] = {};
+    uint8_t layer_warm_b[kMaxGraphLayers][kBT + 1] = {};
+    bool graph_disabled = false;
+
     bool palloc(void** p, size_t n, std::string& err) {
         if (n == 0) { *p = nullptr; return true; }
         cudaError_t e = cudaHostAlloc(p, n, cudaHostAllocPortable);
@@ -460,6 +468,14 @@ struct Ds41Engine::Impl {
 
     ~Impl() {
         pool.stop();
+        for (int il = 0; il < kMaxGraphLayers; ++il) {
+            const int c = card_of(il);
+            if (c < nc) (void) cudaSetDevice(card[c].dev);
+            for (int t = 0; t <= kBT; ++t) {
+                if (layer_graph_a[il][t]) (void) cudaGraphExecDestroy(layer_graph_a[il][t]);
+                if (layer_graph_b[il][t]) (void) cudaGraphExecDestroy(layer_graph_b[il][t]);
+            }
+        }
         for (int c = 0; c < nc; ++c) card[c].destroy();
         for (void* p : pinned_allocs) (void) cudaFreeHost(p);
         pinned_allocs.clear();
@@ -620,7 +636,7 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
     for (int c = 0; c < nc_; ++c) {
         impl_->card[c].dev = cfg.gpus[(size_t) c];
         (void) cudaSetDevice(impl_->card[c].dev);
-        if (cudaStreamCreate(&impl_->card[c].stream) != cudaSuccess ||
+        if (cudaStreamCreateWithFlags(&impl_->card[c].stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&impl_->card[c].ev_route, cudaEventDisableTiming) != cudaSuccess) {
             err = "ds41: cudaStreamCreate/Event failed";
             return false;
@@ -1120,21 +1136,7 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
             }
         }
 
-        // 2b. mHC pre + Attention norm + Attention mHC mixes
-        if (il > 0) {
-            hc_pre_rms_norm(cs->x, cs->coef_f[(il - 1) & 1], kHcCoef,
-                            (const float*) impl_->tensor(il, "attn_norm.weight")->ptr,
-                            T, g.n_embd, g.rms_eps, nullptr, cs->normed, st);
-        } else {
-            rms_norm(cs->cur, (const float*) impl_->tensor(il, "attn_norm.weight")->ptr,
-                     T, g.n_embd, g.rms_eps, cs->normed, st);
-        }
-        hc_mixes(cs->x, (const float*) impl_->tensor(il, "hc_attn_fn.weight")->ptr,
-                 (const float*) impl_->tensor(il, "hc_attn_scale.weight")->ptr,
-                 (const float*) impl_->tensor(il, "hc_attn_base.weight")->ptr,
-                 T, hca, cs->hc_ws, cs->coef_a, st);
-
-        // 2c. Attention (kv_window + compress/compress_window + indexer + q_path + sparse_mqa + attn_out)
+        // 2b-2e. Upload dynamic positions to dp, then run captured HIP Graph A (mHC + Attention + FFN mHC + Router)!
         const int ratio = g.compress_ratio[(size_t) il];
         const int kind = ratio ? 1 : 0;
         int32_t hpos[4 * kMaxT] = {};
@@ -1149,112 +1151,123 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
         int32_t* dp = (ratio && kv_source(il) == il) ? impl_->dpos_l[il] : cs->dpos;
         put_words(hpos, dp, 4 * kMaxT, st);
 
-        strata::kernels::native_quantize_q8_1(cs->normed, cs->xq, g.n_embd, T, st);
-        const DevTensor* wkv = impl_->tensor(il, "attn_kv.weight");
-        strata::kernels::native_mmvq(wkv->type, wkv->ptr, cs->xq, cs->kvraw, g.n_embd, kLatent, T, st);
-        kv_window(cs->kvraw, (const float*) impl_->tensor(il, "attn_kv_a_norm.weight")->ptr,
-                  dp, T, g.rms_eps, cs->freq[kind], nullptr, impl_->ring[il], cfg_.kv_format, st);
+        auto run_graph_a = [&]() {
+            if (il > 0) {
+                hc_pre_rms_norm(cs->x, cs->coef_f[(il - 1) & 1], kHcCoef,
+                                (const float*) impl_->tensor(il, "attn_norm.weight")->ptr,
+                                T, g.n_embd, g.rms_eps, nullptr, cs->normed, st);
+            } else {
+                rms_norm(cs->cur, (const float*) impl_->tensor(il, "attn_norm.weight")->ptr,
+                         T, g.n_embd, g.rms_eps, cs->normed, st);
+            }
+            hc_mixes(cs->x, (const float*) impl_->tensor(il, "hc_attn_fn.weight")->ptr,
+                     (const float*) impl_->tensor(il, "hc_attn_scale.weight")->ptr,
+                     (const float*) impl_->tensor(il, "hc_attn_base.weight")->ptr,
+                     T, hca, cs->hc_ws, cs->coef_a, st);
 
-        const int ks = ratio ? kv_source(il) : -1;
-        if (ratio && ks == il) {
-            CompressArgs ca;
-            ca.ratio = ratio;
-            ca.format = cfg_.kv_format;
-            ca.rms_eps = g.rms_eps;
-            ca.n_embd = g.n_embd;
-            ca.w_kv = (const uint16_t*) impl_->tensor(il, "attn_compressor_kv.weight")->ptr;
-            ca.w_gate = ratio == 2 ? (const uint16_t*) impl_->tensor(il, "attn_compressor_gate.weight")->ptr : nullptr;
-            ca.norm_w = (const float*) impl_->tensor(il, "attn_compressor_norm.weight")->ptr;
-            const DevTensor* ik = impl_->tensor(il, "indexer.attn_k.weight");
-            const DevTensor* ikn = impl_->tensor(il, "indexer.k_norm.weight");
-            ca.w_idx_k = ik ? (const uint16_t*) ik->ptr : nullptr;
-            ca.idx_k_norm_w = ikn ? (const float*) ikn->ptr : nullptr;
-            ca.rope_freq = cs->freq[1];
-            ca.state_kv = impl_->st_kv[il];
-            ca.state_score = impl_->st_sc[il];
-            ca.comp_kv = impl_->comp_kv[il];
-            ca.comp_ik = impl_->comp_ik[il];
-            if (T > 1) compress_window(ca, cs->normed, dp, T, impl_->cws_l[il], st);
-            else compress(ca, cs->normed, dp, 1, cs->cws, st);
-        }
+            strata::kernels::native_quantize_q8_1(cs->normed, cs->xq, g.n_embd, T, st);
+            const DevTensor* wkv = impl_->tensor(il, "attn_kv.weight");
+            strata::kernels::native_mmvq(wkv->type, wkv->ptr, cs->xq, cs->kvraw, g.n_embd, kLatent, T, st);
+            kv_window(cs->kvraw, (const float*) impl_->tensor(il, "attn_kv_a_norm.weight")->ptr,
+                      dp, T, g.rms_eps, cs->freq[kind], nullptr, impl_->ring[il], cfg_.kv_format, st);
 
-        const DevTensor* qa = impl_->tensor(il, "attn_q_a.weight");
-        const DevTensor* qb = impl_->tensor(il, "attn_q_b.weight");
-        QPathWeights qw{qa->ptr, qa->type, (const float*) impl_->tensor(il, "attn_q_a_norm.weight")->ptr,
-                        qb->ptr, qb->type, g.rms_eps};
-        q_latent(cs->xq, qw, T, cs->qr, cs->xq2, st);
+            const int ks = ratio ? kv_source(il) : -1;
+            if (ratio && ks == il) {
+                CompressArgs ca;
+                ca.ratio = ratio;
+                ca.format = cfg_.kv_format;
+                ca.rms_eps = g.rms_eps;
+                ca.n_embd = g.n_embd;
+                ca.w_kv = (const uint16_t*) impl_->tensor(il, "attn_compressor_kv.weight")->ptr;
+                ca.w_gate = ratio == 2 ? (const uint16_t*) impl_->tensor(il, "attn_compressor_gate.weight")->ptr : nullptr;
+                ca.norm_w = (const float*) impl_->tensor(il, "attn_compressor_norm.weight")->ptr;
+                const DevTensor* ik = impl_->tensor(il, "indexer.attn_k.weight");
+                const DevTensor* ikn = impl_->tensor(il, "indexer.k_norm.weight");
+                ca.w_idx_k = ik ? (const uint16_t*) ik->ptr : nullptr;
+                ca.idx_k_norm_w = ikn ? (const float*) ikn->ptr : nullptr;
+                ca.rope_freq = cs->freq[1];
+                ca.state_kv = impl_->st_kv[il];
+                ca.state_score = impl_->st_sc[il];
+                ca.comp_kv = impl_->comp_kv[il];
+                ca.comp_ik = impl_->comp_ik[il];
+                if (T > 1) compress_window(ca, cs->normed, dp, T, impl_->cws_l[il], st);
+                else compress(ca, cs->normed, dp, 1, cs->cws, st);
+            }
 
-        if (ratio && index_source(il) == il) {
-            IndexerArgs ia;
-            ia.mode = index_mode(il);
-            ia.ratio = ratio;
-            ia.format = cfg_.kv_format;
-            ia.n_embd = g.n_embd;
-            ia.n_comp = cfg_.max_context / ratio + 1;
-            ia.w_q = (const uint16_t*) impl_->tensor(il, "indexer.attn_q_b.weight")->ptr;
-            ia.w_proj = (const uint16_t*) impl_->tensor(il, "indexer.proj.weight")->ptr;
-            ia.rope_freq = cs->freq[1];
-            ia.comp_ik = impl_->comp_ik[ks];
-            ia.cand_ids = cs->cand_ids;
-            ia.cand_n = cs->cand_n;
-            ia.out_ids = cs->idx_ids;
-            ia.out_n = cs->idx_n;
-            indexer_select(ia, cs->qr, cs->normed, dp, T, cs->iws, st);
-        }
+            const DevTensor* qa = impl_->tensor(il, "attn_q_a.weight");
+            const DevTensor* qb = impl_->tensor(il, "attn_q_b.weight");
+            QPathWeights qw{qa->ptr, qa->type, (const float*) impl_->tensor(il, "attn_q_a_norm.weight")->ptr,
+                            qb->ptr, qb->type, g.rms_eps};
+            q_latent(cs->xq, qw, T, cs->qr, cs->xq2, st);
 
-        q_heads(qw, T, dp, cs->rope[kind], cs->xq2, cs->q, st);
+            if (ratio && index_source(il) == il) {
+                IndexerArgs ia;
+                ia.mode = index_mode(il);
+                ia.ratio = ratio;
+                ia.format = cfg_.kv_format;
+                ia.n_embd = g.n_embd;
+                ia.n_comp = cfg_.max_context / ratio + 1;
+                ia.w_q = (const uint16_t*) impl_->tensor(il, "indexer.attn_q_b.weight")->ptr;
+                ia.w_proj = (const uint16_t*) impl_->tensor(il, "indexer.proj.weight")->ptr;
+                ia.rope_freq = cs->freq[1];
+                ia.comp_ik = impl_->comp_ik[ks];
+                ia.cand_ids = cs->cand_ids;
+                ia.cand_n = cs->cand_n;
+                ia.out_ids = cs->idx_ids;
+                ia.out_n = cs->idx_n;
+                indexer_select(ia, cs->qr, cs->normed, dp, T, cs->iws, st);
+            }
 
-        MqaArgs ma;
-        ma.n_tokens = T;
-        ma.q = cs->q;
-        ma.win = impl_->ring[il];
-        ma.win_type = cfg_.kv_format == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
-        ma.win_cap = kWindowSlots;
-        ma.win_start = dp + kMaxT;
-        ma.win_n = dp + 2 * kMaxT;
-        if (ratio) {
-            ma.comp = impl_->comp_kv[ks];
-            ma.comp_type = cfg_.kv_format == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-            ma.sel = cs->idx_ids;
-            ma.n_sel = kTopK;
-            ma.comp_limit = dp + 3 * kMaxT;
-        }
-        ma.sinks = (const float*) impl_->tensor(il, "attn_sinks.weight")->ptr;
-        ma.pos = dp;
-        ma.rope = cs->rope[kind];
-        ma.xq_out = cs->xq;
-        sparse_mqa(ma, cs->mws, st);
+            q_heads(qw, T, dp, cs->rope[kind], cs->xq2, cs->q, st);
 
-        const DevTensor* oa = impl_->tensor(il, "attn_output_a.weight");
-        const DevTensor* ob = impl_->tensor(il, "attn_output_b.weight");
-        attn_out_q8(cs->xq, AttnOutWeights{oa->ptr, oa->type, ob->ptr, ob->type}, T, cs->xq, cs->oa, cs->attn_out, st);
-        hc_post(cs->attn_out, cs->x, cs->coef_a, kHcCoef, T, g.n_embd, cs->x2, st);
+            MqaArgs ma;
+            ma.n_tokens = T;
+            ma.q = cs->q;
+            ma.win = impl_->ring[il];
+            ma.win_type = cfg_.kv_format == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+            ma.win_cap = kWindowSlots;
+            ma.win_start = dp + kMaxT;
+            ma.win_n = dp + 2 * kMaxT;
+            if (ratio) {
+                ma.comp = impl_->comp_kv[ks];
+                ma.comp_type = cfg_.kv_format == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
+                ma.sel = cs->idx_ids;
+                ma.n_sel = kTopK;
+                ma.comp_limit = dp + 3 * kMaxT;
+            }
+            ma.sinks = (const float*) impl_->tensor(il, "attn_sinks.weight")->ptr;
+            ma.pos = dp;
+            ma.rope = cs->rope[kind];
+            ma.xq_out = cs->xq;
+            sparse_mqa(ma, cs->mws, st);
 
-        // 2d. FFN mHC mixes + FFN norm (single-pass mHC uses coef_a!)
-        hc_mixes(cs->x2, (const float*) impl_->tensor(il, "hc_ffn_fn.weight")->ptr,
-                 (const float*) impl_->tensor(il, "hc_ffn_scale.weight")->ptr,
-                 (const float*) impl_->tensor(il, "hc_ffn_base.weight")->ptr,
-                 T, hca, cs->hc_ws, cs->coef_f[il & 1], st);
-        hc_pre_rms_norm(cs->x2, cs->coef_a, kHcCoef, (const float*) impl_->tensor(il, "ffn_norm.weight")->ptr,
-                        T, g.n_embd, g.rms_eps, nullptr, cs->normed, st);
+            const DevTensor* oa = impl_->tensor(il, "attn_output_a.weight");
+            const DevTensor* ob = impl_->tensor(il, "attn_output_b.weight");
+            attn_out_q8(cs->xq, AttnOutWeights{oa->ptr, oa->type, ob->ptr, ob->type}, T, cs->xq, cs->oa, cs->attn_out, st);
+            hc_post(cs->attn_out, cs->x, cs->coef_a, kHcCoef, T, g.n_embd, cs->x2, st);
 
-        // 2e. Router + async pinned D2H of ids & normed -> record ev_route -> launch shared_expert IMMEDIATELY!
-        const DevTensor* gate = impl_->tensor(il, "ffn_gate_inp.weight");
-        const DevTensor* bias = impl_->tensor(il, "exp_probs_b.bias");
-        if (gate->type == 30) {
-            router_bf16(cs->normed, (const uint16_t*) gate->ptr, bias ? (const float*) bias->ptr : nullptr,
-                        T, ra, cs->rlogits, cs->rids, cs->rw, st);
-        } else {
-            router(cs->normed, (const float*) gate->ptr, bias ? (const float*) bias->ptr : nullptr,
-                   T, ra, cs->rlogits, cs->rids, cs->rw, st);
-        }
-        (void) cudaMemcpyAsync(impl_->h_ids, cs->rids, (size_t) T * g.n_used * 4, cudaMemcpyDeviceToHost, st);
-        (void) cudaMemcpyAsync(impl_->h_x, cs->normed, (size_t) T * g.n_embd * 4, cudaMemcpyDeviceToHost, st);
-        (void) cudaEventRecord(cs->ev_route, st);
+            // 2d. FFN mHC mixes + FFN norm (single-pass mHC uses coef_a!)
+            hc_mixes(cs->x2, (const float*) impl_->tensor(il, "hc_ffn_fn.weight")->ptr,
+                     (const float*) impl_->tensor(il, "hc_ffn_scale.weight")->ptr,
+                     (const float*) impl_->tensor(il, "hc_ffn_base.weight")->ptr,
+                     T, hca, cs->hc_ws, cs->coef_f[il & 1], st);
+            hc_pre_rms_norm(cs->x2, cs->coef_a, kHcCoef, (const float*) impl_->tensor(il, "ffn_norm.weight")->ptr,
+                            T, g.n_embd, g.rms_eps, nullptr, cs->normed, st);
 
-        // Shared expert runs on GPU while host waits on ev_route & dispatches CPU experts!
-        strata::kernels::native_quantize_q8_1(cs->normed, cs->xq, g.n_embd, T, st);
-        {
+            // 2e. Router
+            const DevTensor* gate = impl_->tensor(il, "ffn_gate_inp.weight");
+            const DevTensor* bias = impl_->tensor(il, "exp_probs_b.bias");
+            if (gate->type == 30) {
+                router_bf16(cs->normed, (const uint16_t*) gate->ptr, bias ? (const float*) bias->ptr : nullptr,
+                            T, ra, cs->rlogits, cs->rids, cs->rw, st);
+            } else {
+                router(cs->normed, (const float*) gate->ptr, bias ? (const float*) bias->ptr : nullptr,
+                       T, ra, cs->rlogits, cs->rids, cs->rw, st);
+            }
+        };
+
+        auto run_graph_b = [&]() {
+            strata::kernels::native_quantize_q8_1(cs->normed, cs->xq, g.n_embd, T, st);
             const DevTensor* sg = impl_->tensor(il, "ffn_gate_shexp.weight");
             const DevTensor* su = impl_->tensor(il, "ffn_up_shexp.weight");
             const DevTensor* sd = impl_->tensor(il, "ffn_down_shexp.weight");
@@ -1262,7 +1275,70 @@ bool Ds41Engine::step_batch(const int32_t* tokens, int T, int64_t pos0, bool wan
             strata::kernels::native_mmvq(su->type, su->ptr, cs->xq, cs->sh_u, g.n_embd, g.n_ff_exp, T, st);
             swiglu_clamped_q8_1(cs->sh_g, cs->sh_u, g.clamp_shexp[(size_t) il], cs->sh_q, T * g.n_ff_exp, st);
             strata::kernels::native_mmvq(sd->type, sd->ptr, cs->sh_q, cs->sh_out, g.n_ff_exp, g.n_embd, T, st);
-        }
+        };
+
+        static const bool env_no_graph = []() {
+            const char* ng = std::getenv("STRATA_DS41_NO_GRAPH");
+            return ng && ng[0] != '\0' && ng[0] != '0';
+        }();
+        auto exec_captured = [&](cudaGraphExec_t& slot, uint8_t& warm, const char* tag, auto&& fn) {
+            if (!env_no_graph && !impl_->graph_disabled && il < Impl::kMaxGraphLayers && T <= kBT) {
+                if (!warm) {
+                    warm = 1;
+                    fn();
+                    return;
+                }
+                if (!slot) {
+                    cudaGraph_t gr = nullptr;
+                    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        bool threw = false;
+                        try {
+                            fn();
+                        } catch (const std::exception& ex) {
+                            threw = true;
+                            std::fprintf(stderr, "[ds41] HIP graph %s capture threw (L%d T=%d): %s; falling back to eager\n",
+                                         tag, il, T, ex.what());
+                        }
+                        cudaError_t ce = cudaStreamEndCapture(st, &gr);
+                        if (!threw && ce == cudaSuccess && gr) {
+                            cudaGraphExec_t ex = nullptr;
+                            if (cudaGraphInstantiate(&ex, gr, 0) == cudaSuccess && ex) {
+                                slot = ex;
+                            } else {
+                                std::fprintf(stderr, "[ds41] HIP graph %s instantiate failed (L%d T=%d): %s; falling back to eager\n",
+                                             tag, il, T, cudaGetErrorString(cudaGetLastError()));
+                                impl_->graph_disabled = true;
+                            }
+                            (void) cudaGraphDestroy(gr);
+                        } else {
+                            if (gr) (void) cudaGraphDestroy(gr);
+                            if (!threw) {
+                                std::fprintf(stderr, "[ds41] HIP graph %s end-capture failed (L%d T=%d): %s; falling back to eager\n",
+                                             tag, il, T, cudaGetErrorString(ce));
+                            }
+                            impl_->graph_disabled = true;
+                            (void) cudaGetLastError();
+                        }
+                    } else {
+                        impl_->graph_disabled = true;
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (slot) {
+                    (void) cudaGraphLaunch(slot, st);
+                    return;
+                }
+            }
+            fn();
+        };
+
+        exec_captured(impl_->layer_graph_a[il][T], impl_->layer_warm_a[il][T], "A", run_graph_a);
+        (void) cudaMemcpyAsync(impl_->h_ids, cs->rids, (size_t) T * g.n_used * 4, cudaMemcpyDeviceToHost, st);
+        (void) cudaMemcpyAsync(impl_->h_x, cs->normed, (size_t) T * g.n_embd * 4, cudaMemcpyDeviceToHost, st);
+        (void) cudaEventRecord(cs->ev_route, st);
+
+        // Shared expert runs on GPU (captured Graph B) while host waits on ev_route & dispatches CPU experts!
+        exec_captured(impl_->layer_graph_b[il][T], impl_->layer_warm_b[il][T], "B", run_graph_b);
 
         // Wait ONLY for ids + h_x to land (NOT for shared_expert!)
         (void) cudaEventSynchronize(cs->ev_route);
