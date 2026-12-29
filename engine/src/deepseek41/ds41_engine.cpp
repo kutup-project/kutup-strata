@@ -608,10 +608,9 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
     }
 
     nc_ = (cfg.gpus.size() >= 2 && dev_count >= 2) ? 2 : 1;
-    // Balance hot-expert capacity per layer across GPU 0 and GPU 1: GPU 1 also holds
-    // lm_head + logits (+ DSpark when head_extra_reserve_mib > 0), so shifting cut to
-    // 23 (with DSpark) or 21 (without) equalizes experts/layer and maximizes GPU hit rate.
-    cut_ = (nc_ == 2) ? (cfg.head_extra_reserve_mib >= 2048 ? 23 : 21) : 0;
+    // Keep cut = 20 so IndexMode::Level1 (layer 20) and all Level2 layers (21..39)
+    // live on GPU 1 and share the same device-local sparse indexer buffers.
+    cut_ = (nc_ == 2) ? 20 : 0;
     impl_->nc = nc_;
     impl_->cut = cut_;
     for (int c = 0; c < nc_; ++c) {
