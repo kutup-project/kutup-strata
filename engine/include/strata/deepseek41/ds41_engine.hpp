@@ -59,6 +59,8 @@ public:
 
     bool load(const Ds41Config& cfg, std::string& err);
     void reset();
+    // Rewind KV/compressor/Engram history to a block-aligned prefix position (pos % lcm(compress_ratios) == 0).
+    void rewind_to(int64_t pos);
 
     /// Single-token forward pass at position `pos`.
     bool step(int32_t token, int64_t pos, bool want_logits, int32_t* next_tok, float* logits_out, std::string& err) {

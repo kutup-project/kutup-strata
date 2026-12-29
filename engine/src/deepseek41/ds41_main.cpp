@@ -231,16 +231,25 @@ static int run_stdio_server(Ds41Engine& engine, Ds41Dspark* dspark, int dspark_d
             continue;
         }
 
+        size_t kv_align = 1;
+        for (int r : g.compress_ratio) {
+            if (r > 1) {
+                size_t a = kv_align, b = (size_t) r;
+                while (b) { size_t t = a % b; a = b; b = t; }
+                kv_align = (kv_align / a) * (size_t) r;
+            }
+        }
         size_t common = 0;
         const size_t max_common = std::min(kv_tokens.size(), prompt.size() > 0 ? prompt.size() - 1 : 0);
         while (common < max_common && kv_tokens[common] == prompt[common]) ++common;
         if (common < kv_tokens.size()) {
-            common -= (common % 2);
+            common -= (common % kv_align);
             if (common == 0) {
                 engine.reset();
                 if (dspark) dspark->reset();
-            } else if (dspark) {
-                dspark->forget_from((int64_t) common);
+            } else {
+                engine.rewind_to((int64_t) common);
+                if (dspark) dspark->forget_from((int64_t) common);
             }
         }
         kv_tokens.resize(common);

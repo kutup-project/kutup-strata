@@ -561,7 +561,15 @@ bool Ds41Engine::embedding_row(int32_t token, float* out, std::string& err) cons
 }
 
 void Ds41Engine::reset() {
-    impl_->tok_hist.clear();
+    rewind_to(0);
+}
+
+void Ds41Engine::rewind_to(int64_t pos) {
+    if (pos <= 0) {
+        impl_->tok_hist.clear();
+    } else if ((int64_t) impl_->tok_hist.size() > pos) {
+        impl_->tok_hist.resize((size_t) pos);
+    }
     impl_->win_pos0 = -1;
     impl_->win_n = 0;
     const Geometry& g = pack_.geo;
@@ -893,6 +901,32 @@ bool Ds41Engine::load(const Ds41Config& cfg, std::string& err) {
             const uint64_t sz = el.blob_size(e);
             if (rank_of[(size_t) il][(size_t) e] < nv) card_vram_need[c] += sz;
             else ram_need += sz;
+        }
+    }
+
+    // Pre-flight host RAM check BEFORE GPU/RAM allocation so we never trigger Linux OOM killer
+    // (an OOM SIGKILL mid-load can leave orphaned BOs in AMDGPU KFD).
+    {
+        const size_t engram_need = pack_.engram.present ? (size_t) (pack_.engram.rows * (uint64_t) pack_.engram.row_bytes) : 0;
+        const size_t total_ram_need = ram_need + engram_need;
+        FILE* mf = std::fopen("/proc/meminfo", "r");
+        if (mf) {
+            char line[256];
+            size_t avail_kb = 0;
+            while (std::fgets(line, sizeof(line), mf)) {
+                if (std::sscanf(line, "MemAvailable: %zu kB", &avail_kb) == 1) break;
+            }
+            std::fclose(mf);
+            const size_t avail_b = avail_kb * 1024ull;
+            constexpr size_t kSafetyB = 4ull * 1024ull * 1024ull * 1024ull;
+            if (avail_b > 0 && total_ram_need + kSafetyB > avail_b) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "ds41: insufficient host RAM (need %.1f GiB + 4 GiB headroom, available %.1f GiB; stop sleeping sidecars or use IQ1_M)",
+                              total_ram_need / 1073741824.0, avail_b / 1073741824.0);
+                err = buf;
+                return false;
+            }
         }
     }
 
